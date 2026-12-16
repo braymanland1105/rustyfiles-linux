@@ -13,20 +13,25 @@ pub mod image;
 pub mod info;
 pub mod markdown;
 pub mod pdf;
+#[cfg(windows)]
 pub mod rd_video;
 pub(crate) mod rtl_markdown;
 pub mod text;
 mod text_select;
+#[cfg(windows)]
 pub mod video;
 pub mod zoom;
 
 use super::viewer::Viewer;
 
 pub fn all() -> Vec<Box<dyn Viewer>> {
-    vec![
-        Box::new(image::ImageViewer::default()),
-        Box::new(video::VideoViewer::default()),
-        Box::new(pdf::PdfViewer::default()),
+    #[allow(unused_mut)]
+    let mut v: Vec<Box<dyn Viewer>> = vec![Box::new(image::ImageViewer::default())];
+    // (the video viewer decodes through rustdecoder's Windows GPU path; elsewhere a video shows its thumbnail)
+    #[cfg(windows)]
+    v.push(Box::new(video::VideoViewer::default()));
+    v.extend([
+        Box::new(pdf::PdfViewer::default()) as Box<dyn Viewer>,
         // (before the archive viewer: a docx is a zip, and equal priorities go in this order)
         Box::new(document::DocumentViewer::default()),
         Box::new(archive::ArchiveViewer::default()),
@@ -36,7 +41,8 @@ pub fn all() -> Vec<Box<dyn Viewer>> {
         Box::new(font::FontViewer::default()),
         Box::new(hex::HexViewer::default()),
         Box::new(text::TextViewer::default()),
-    ]
+    ]);
+    v
 }
 
 pub(crate) fn file_name(p: &std::path::Path) -> String {

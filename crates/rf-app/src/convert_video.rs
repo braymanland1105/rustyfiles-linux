@@ -18,6 +18,7 @@ use rf_convert::video::{self, VideoJob, VideoOptions, VideoQuality, VideoTarget}
 
 use crate::fluent_menu::{Item, MenuIcon};
 use crate::t;
+use crate::NoWindow;
 
 /// A helper that says nothing for this long is stuck (a driver that hangs) and is ended. Progress comes with every few pictures, so a
 /// healthy encoder never stays quiet near this long.
@@ -75,8 +76,6 @@ pub fn convert_one(source: &Path, target: VideoTarget, options: &VideoOptions, c
 }
 
 fn run_helper(job: &VideoJob, cancel: &AtomicBool, progress: &dyn Fn(u32)) -> anyhow::Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe()?;
     let mut child = Command::new(exe)
         .arg(crate::convert_video_helper::ARG)
@@ -84,7 +83,7 @@ fn run_helper(job: &VideoJob, cancel: &AtomicBool, progress: &dyn Fn(u32)) -> an
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .no_window()
         .spawn()?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no pipe to the converter"))?;
     let (tx, rx) = std::sync::mpsc::channel::<Line>();

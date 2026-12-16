@@ -293,7 +293,7 @@ fn run_thumbnailer(path: &Path, px: u32) -> Option<image::RgbaImage> {
 
 /// `file://` URI of a path, escaped as GLib does (`g_filename_to_uri`): the thumbnail cache is keyed by the md5 of this exact
 /// text, so a different escape would miss the thumbnails other programs made.
-fn uri_of(p: &Path) -> String {
+pub(crate) fn uri_of(p: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let mut s = String::from("file://");
     for &b in p.as_os_str().as_bytes() {

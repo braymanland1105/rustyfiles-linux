@@ -560,7 +560,11 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
         }
     }
     // (issue 3259: only G: and H: were looked at, so a folder on D:, or a virtual drive with another letter, was never listed)
+    #[cfg(windows)]
     let installed = windows_registry::CURRENT_USER.open(r"Software\Google\DriveFS").is_ok();
+    // (on Linux a Drive client is a mount or a folder, found by the candidates below)
+    #[cfg(not(windows))]
+    let installed = false;
     let network: Vec<char> = rf_win::drives::mapped_drives().into_iter().map(|(l, _)| l).collect();
     let present: Vec<char> = ('A'..='Z').filter(|&l| !network.contains(&l) && rf_win::drives::letter_present(l)).collect();
     for path in google_drive_candidates(&present, dirs::home_dir().as_deref(), installed) {
@@ -578,7 +582,8 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
         let shell_icon = r.shell_item();
         add(r.name, r.path, L::Cloud, shell_icon);
     }
-    // WSL distributions registered for this user
+    // WSL distributions registered for this user (a Windows thing; on Linux they are folders like any other)
+    #[cfg(windows)]
     if let Ok(lxss) = windows_registry::CURRENT_USER.open(r"Software\Microsoft\Windows\CurrentVersion\Lxss") {
         if let Ok(keys) = lxss.keys() {
             for k in keys {

@@ -264,7 +264,10 @@ mod tests {
 
     use super::{Control, Entry, Section, choice_labels, entries, grouped, intro, kept_line, layout_line, whose_line};
     use crate::dock::parts;
+    #[cfg(windows)]
     use crate::dock_page::while_turkish;
+    #[cfg(not(windows))]
+    fn while_turkish<T>(f: impl FnOnce() -> T) -> T { f() }
     use crate::settings::Settings;
 
     #[test]

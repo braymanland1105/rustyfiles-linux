@@ -533,7 +533,11 @@ impl RecycleView {
         if keys.is_empty() {
             return;
         }
+        #[cfg(windows)]
         let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        #[cfg(not(windows))]
+        let ui_thread = 0u32;
+        #[cfg(windows)]
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         }

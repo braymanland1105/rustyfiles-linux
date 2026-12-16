@@ -3275,19 +3275,35 @@ pub fn apply_component_theme(cx: &mut App) {
         t.tokens.popover = p.card_bg.into();
         t.popover_foreground = p.text;
     });
-    // the chosen font, else Windows 11's own typeface (optical sizes) when present
-    let explorer_font = {
-        let s = cx.global::<Settings>();
-        s.windows_file_explorer_theme && s.explorer_metrics
-    };
+    // the chosen font, else the platform's own: Windows 11's typeface (optical sizes) when present,
+    // or on Linux the first of the usual desktop families that is installed
     if let Some(f) = cx.global::<Settings>().font.clone() {
         Theme::update(cx, |t| t.font_family = f.into());
-    } else if explorer_font {
-        // with Explorer's measures, its typeface too: the classic File Explorer writes in Segoe UI, not in Windows 11's Segoe UI
-        // Variable (other shapes, side by side)
-        Theme::update(cx, |t| t.font_family = "Segoe UI".into());
-    } else if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
-        Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
+    } else {
+        #[cfg(windows)]
+        {
+            let explorer_font = {
+                let s = cx.global::<Settings>();
+                s.windows_file_explorer_theme && s.explorer_metrics
+            };
+            if explorer_font {
+                // with Explorer's measures, its typeface too: the classic File Explorer writes in Segoe UI, not in Windows 11's Segoe UI
+                // Variable (other shapes, side by side)
+                Theme::update(cx, |t| t.font_family = "Segoe UI".into());
+            } else if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
+                Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let names = cx.text_system().all_font_names();
+            let pick = ["Noto Sans", "Cantarell", "Ubuntu", "DejaVu Sans", "Liberation Sans", "FreeSans"]
+                .into_iter()
+                .find(|f| names.iter().any(|n| n == f));
+            if let Some(f) = pick {
+                Theme::update(cx, |t| t.font_family = f.into());
+            }
+        }
     }
 }
 

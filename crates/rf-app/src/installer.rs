@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
+#[cfg(windows)]
 use velopack::sources::GithubSource;
+#[cfg(windows)]
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
@@ -54,6 +56,10 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
 
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
+    #[cfg(not(windows))]
+    return;
+    #[cfg(windows)]
+    {
     let first = std::env::args().nth(1);
     // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
     let dismissed = crate::settings::Settings::dismissed_update_only();
@@ -67,6 +73,7 @@ pub fn startup() {
         .on_after_update_fast_callback(|_| after_install_or_update())
         .on_before_uninstall_fast_callback(|_| before_uninstall())
         .run();
+    }
 }
 
 /// Registrations that are on follow this install: the default file manager, DirectLook's start
@@ -207,8 +214,10 @@ fn learn_importance(target: &str) {
     }
     *IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()) = important.then(|| target.to_string());
 }
+#[cfg(windows)]
 static PENDING: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 /// The update a check found and did not download (`State::Available`), for the About page's Download button.
+#[cfg(windows)]
 static AVAILABLE: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 
 pub fn state() -> State {
@@ -281,6 +290,7 @@ pub fn takes_betas(switch_on: bool, this_version: &str) -> bool {
     switch_on || is_beta(this_version)
 }
 
+#[cfg(windows)]
 fn manager() -> Option<UpdateManager> {
     let betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
     UpdateManager::new(GithubSource::new(REPO, None, betas), None, None).ok()
@@ -304,7 +314,18 @@ where
 
 pub fn version() -> String {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| manager().map(|m| m.get_current_version_as_string()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())).clone()
+    V.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            manager().map(|m| m.get_current_version_as_string()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+        }
+        // Linux packages are updated by the package manager, not by an installer inside the app
+        #[cfg(not(windows))]
+        {
+            env!("CARGO_PKG_VERSION").to_string()
+        }
+    })
+    .clone()
 }
 
 /// Whether the difference packages between the installed version and the newest one are less to download than the full package.
@@ -384,6 +405,15 @@ fn check_with(download: bool, quiet: bool) {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_check(download);
     }
+    #[cfg(not(windows))]
+    {
+        // Linux builds are updated by the package manager (or by the user), not from inside
+        let _ = (download, quiet);
+        set(State::NotInstalled);
+        return;
+    }
+    #[cfg(windows)]
+    {
     // the Store edition is the Store's to update (its policy: no updates of its own): asked whether the Store has one
     if rf_win::package::is_packaged() {
         if !quiet {
@@ -460,6 +490,7 @@ fn check_with(download: bool, quiet: bool) {
             }
         }
     }
+    }
 }
 
 /// Downloads the update a check found and left (`State::Available`), or looks again and downloads when there is none kept.
@@ -468,14 +499,18 @@ pub fn download_available() {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_download();
     }
-    let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
-    match (kept, manager()) {
-        (Some(info), Some(um)) => fetch(&um, info),
-        _ => check(true),
+    #[cfg(windows)]
+    {
+        let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
+        match (kept, manager()) {
+            (Some(info), Some(um)) => fetch(&um, info),
+            _ => check(true),
+        }
     }
 }
 
 /// Downloads `info` and makes it the update applied at the next start.
+#[cfg(windows)]
 fn fetch(um: &UpdateManager, info: UpdateInfo) {
     let v = info.TargetFullRelease.Version.clone();
     set(State::Downloading(v.clone(), 0));
@@ -554,6 +589,10 @@ pub fn restart_to_update() {
         log::warn!("update: not applied, this process runs inside the package {package}");
         return;
     }
+    #[cfg(not(windows))]
+    return;
+    #[cfg(windows)]
+    {
     let Some(um) = manager() else { return };
     let pending = PENDING.lock().unwrap().clone();
     rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
@@ -582,6 +621,7 @@ pub fn restart_to_update() {
             }
             set(State::Failed(e.to_string()));
         }
+    }
     }
 }
 

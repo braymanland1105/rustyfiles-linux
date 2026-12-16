@@ -43,7 +43,11 @@ impl Global for Host {}
 /// whoever takes it first answers, and the other finds it gone.
 pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, window: Option<AnyWindowHandle>, cx: &mut App) {
     let main_wins = crate::workspace::main_windows(cx);
+    #[cfg(windows)]
     let cover_ids = crate::shell::cover::window_ids(cx);
+    // (no desktop cover on Linux: the dialog goes in a main window)
+    #[cfg(not(windows))]
+    let cover_ids: Vec<_> = Vec::new();
     let can_render = |w: AnyWindowHandle| main_wins.contains(&w) || cover_ids.contains(&w.window_id());
     let cover_win = || cx.windows().into_iter().find(|w| cover_ids.contains(&w.window_id()));
     let target = window

@@ -38,6 +38,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rf_win::thumbs::Bgra;
+use crate::NoWindow;
 
 /// How long a caller waits for a helper's answer; a clip on a slow share or a hung driver ends here and the helper is killed.
 const LIMIT: Duration = Duration::from_secs(5);
@@ -98,9 +99,33 @@ fn read_u32(r: &mut impl Read) -> io::Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
+/// A path as the request's UTF-16 units (Windows' own wide form there).
+fn path_units(p: &Path) -> Vec<u16> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        p.as_os_str().encode_wide().collect()
+    }
+    #[cfg(not(windows))]
+    {
+        p.to_string_lossy().encode_utf16().collect()
+    }
+}
+
+fn path_from_units(units: &[u16]) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt as _;
+        PathBuf::from(std::ffi::OsString::from_wide(units))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(String::from_utf16_lossy(units))
+    }
+}
+
 pub fn write_request(w: &mut impl Write, path: &Path, size: u32) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let wide = path_units(path);
     if wide.is_empty() || wide.len() > MAX_PATH_UNITS {
         return Err(bad("path length"));
     }
@@ -118,7 +143,6 @@ pub fn write_request(w: &mut impl Write, path: &Path, size: u32) -> io::Result<(
 
 /// Reads one request; `Ok(None)` when the input ended cleanly before a request began.
 pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
-    use std::os::windows::ffi::OsStringExt;
     let mut magic = [0u8; 4];
     // (a clean end is no byte at all; a cut inside the magic is an error)
     let mut got = 0;
@@ -143,7 +167,7 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let wide: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    Ok(Some((PathBuf::from(std::ffi::OsString::from_wide(&wide)), size)))
+    Ok(Some((path_from_units(&wide), size)))
 }
 
 pub fn write_reply(w: &mut impl Write, pic: Option<&Bgra>) -> io::Result<()> {
@@ -345,9 +369,7 @@ pub fn set_helper_exe(path: PathBuf) {
 
 /// Starts `rustyfiles.exe --thumb-helper` with its input and output piped to us.
 fn spawn_helper() -> io::Result<Conn> {
-    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = match HELPER_EXE.get() {
         Some(p) => p.clone(),
         None => std::env::current_exe()?,
@@ -357,7 +379,7 @@ fn spawn_helper() -> io::Result<Conn> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .no_window()
         .spawn()?;
     let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
         (Some(i), Some(o)) => (i, o),

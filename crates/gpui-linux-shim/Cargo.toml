@@ -1,0 +1,12 @@
+[package]
+name = "gpui-linux-shim"
+description = "The API of GPUI's Windows layer on Linux, where GPUI's own window does the work: inert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# the app speaks to `gpui_windows::...`; on Linux that name is this shim
+name = "gpui_windows"
+path = "src/lib.rs"

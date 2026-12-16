@@ -1,6 +1,10 @@
 //! rustyfiles ve DirectLook'un ortak kodu; iki program da bu kütüphaneyi kullanır.
 
 mod actions;
+#[cfg(windows)]
+mod admin_helper;
+#[cfg(not(windows))]
+#[path = "admin_helper_linux.rs"]
 mod admin_helper;
 mod torrent_choice;
 mod state_api;
@@ -40,9 +44,99 @@ mod ctx_menu;
 mod nav_anim;
 mod disk_dupes;
 mod disk_usage;
+#[cfg(windows)]
 pub mod dock;
+/// On Linux the dock is not built (it replaces Windows' taskbar): only what the rest of the app
+/// reads from it - the settings model, the colours, the size preference - is.
+#[cfg(not(windows))]
+pub mod dock {
+    #[path = "look.rs"]
+    pub mod look;
+    #[path = "parts.rs"]
+    pub mod parts;
+    #[path = "size_pref.rs"]
+    pub mod size_pref;
+
+    /// The dock's size factor (pure, from the size setting): 1.0 is the default, the range is a half to one and a half.
+    pub mod size {
+        pub fn sane(size: f32) -> f32 {
+            if size.is_finite() { size.clamp(0.5, 1.5) } else { 1.0 }
+        }
+        pub fn unit(scale: f32, size: f32) -> f32 { scale * sane(size) }
+    }
+
+    pub mod control {
+        /// The name the dock's single instance and its pipe go by.
+        pub const APP: &str = "rustyfiles-dock";
+        /// The dock settings a message from the dock changes.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct MenuSettings;
+        impl MenuSettings {
+            pub fn decode(_msg: &str) -> Option<MenuSettings> { None }
+            pub fn of(_s: &crate::settings::Settings) -> MenuSettings { MenuSettings }
+            pub fn apply(&self, _s: &mut crate::settings::Settings) {}
+        }
+        pub fn stop_now() {}
+        pub fn stop_for_update() {}
+        pub fn sync_process(_s: &crate::settings::Settings) {}
+    }
+
+    pub mod actions {
+        /// Starts the program in a process of its own.
+        pub fn run_rustyfiles(args: Vec<String>) {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).args(args).spawn();
+            }
+        }
+        /// The arguments that open a folder showing a file: the folder is what is opened (no shell selection).
+        pub fn show_in_folder_args(path: &std::path::Path) -> Vec<String> {
+            vec![path.parent().unwrap_or(path).to_string_lossy().into_owned()]
+        }
+    }
+}
 mod desktop_page;
+#[cfg(windows)]
 mod dock_page;
+/// The dock's settings page is not built on Linux; what other pages and their tests ask of it answers "nothing".
+#[cfg(not(windows))]
+pub mod dock_page {
+    pub fn while_turkish<T>(f: impl FnOnce() -> T) -> T {
+        let before = crate::i18n::active();
+        crate::i18n::set(crate::i18n::Lang::Tr);
+        let out = f();
+        crate::i18n::set(before);
+        out
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Section;
+    impl Section {
+        pub const ALL: [Section; 0] = [];
+        pub fn sub(self) -> crate::settings_nav::Sub {
+            crate::settings_nav::Sub::GeneralLanguage
+        }
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct Entry {
+        pub title: String,
+        pub section: Section,
+    }
+
+    pub fn entries() -> Vec<Entry> {
+        Vec::new()
+    }
+
+    pub fn page(
+        _p: &crate::theme::Palette,
+        _s: &crate::settings::Settings,
+        _size: Option<gpui_kit::AnyElement>,
+        _side: Option<gpui_kit::AnyElement>,
+        _opacity: Option<gpui_kit::AnyElement>,
+    ) -> Vec<gpui_kit::AnyElement> {
+        Vec::new()
+    }
+}
 mod fluent_menu;
 mod flyout;
 mod glass;
@@ -68,7 +162,15 @@ mod logfile;
 mod layouts;
 pub mod look;
 mod image_cache;
-pub mod video_thumb;
+#[cfg(windows)]
+mod video_thumb;
+#[cfg(not(windows))]
+#[path = "video_thumb_linux.rs"]
+mod video_thumb;
+#[cfg(windows)]
+mod video_thumb_helper;
+#[cfg(not(windows))]
+#[path = "video_thumb_helper_linux.rs"]
 mod video_thumb_helper;
 mod installer;
 mod open_rules_page;
@@ -84,6 +186,7 @@ mod settings_merge;
 mod sidebar_groups;
 mod shellless;
 pub mod shell;
+#[cfg(windows)]
 mod snip;
 mod sftp_ask;
 mod shell_view;
@@ -97,6 +200,7 @@ mod suggest;
 mod notices;
 mod settings_view;
 mod share;
+#[cfg(windows)]
 mod taskbar_preview;
 mod update_splash;
 mod shelf_view;
@@ -115,6 +219,10 @@ mod quick_jump;
 mod quick_search;
 mod quicklook;
 mod run_mode;
+#[cfg(windows)]
+mod seer;
+#[cfg(not(windows))]
+#[path = "seer_linux.rs"]
 mod seer;
 mod run_names;
 mod settings_rows;
@@ -131,6 +239,11 @@ mod themes;
 mod themes_market;
 mod thumb_cache;
 mod workspace;
+
+// On Linux the platform layer is rf-linux; it answers to the same `rf_win::` paths the app uses
+// everywhere, so nothing else in the source has to know which platform it is built for.
+#[cfg(target_os = "linux")]
+extern crate rf_linux as rf_win;
 
 use std::path::PathBuf;
 
@@ -263,6 +376,7 @@ pub(crate) fn install_panic_log() {
             }
         }
         // (the shell host's process also says it in the log, where the other exit reasons are)
+        #[cfg(windows)]
         shell::exits::on_panic(info);
         // Explorer's desktop icons, if a see-through desktop of this process hid them (issue 2782)
         rf_win::desktop::explorer_icons::show_back_now();
@@ -339,7 +453,7 @@ fn delete_old_copies(root: &std::path::Path, keep: &[PathBuf]) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod dialog_copy_tests {
     use std::os::windows::fs::OpenOptionsExt as _;
 
@@ -387,15 +501,39 @@ fn dialog_copy(root: &std::path::Path) -> Option<String> {
     Some(dst.display().to_string())
 }
 
+/// Starts a child process without a console window of its own: Windows has to be told, Linux has no such window to make.
+pub(crate) trait NoWindow {
+    fn no_window(&mut self) -> &mut Self;
+}
+
+impl NoWindow for std::process::Command {
+    fn no_window(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            self.creation_flags(0x0800_0000);
+        }
+        self
+    }
+}
+
 /// A lock across processes: a file held open with no sharing. Waits up to three seconds for it, then goes on without it (better
 /// than never registering).
 struct FileLock(#[allow(dead_code)] Option<std::fs::File>);
 
 impl FileLock {
     fn take(path: &std::path::Path) -> FileLock {
-        use std::os::windows::fs::OpenOptionsExt as _;
         for _ in 0..60 {
-            if let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path) {
+            // Windows: held with no sharing, so another process's open fails. Unix: an advisory lock would
+            // be needed for that, and the file is only a lock for the registration below.
+            #[cfg(windows)]
+            let opened = {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path)
+            };
+            #[cfg(not(windows))]
+            let opened = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path);
+            if let Ok(f) = opened {
                 return FileLock(Some(f));
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -409,15 +547,19 @@ impl FileLock {
 /// picker fail (Snipping Tool crashed on Save as). Read and execute for ALL APPLICATION PACKAGES
 /// and ALL RESTRICTED APPLICATION PACKAGES, inherited by the files copied in after.
 fn grant_app_packages(dir: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("icacls")
-        .arg(dir)
-        .args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    // (app packages are a Windows thing: on Linux the file is the user's own)
+    #[cfg(not(windows))]
+    let _ = dir;
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .no_window()
+            .status();
+    }
 }
 
 #[cfg(test)]
@@ -524,8 +666,10 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() || std::env::var_os("RUSTYFILES_STATE_API").is_some() {
         state_api::apply(s.state_api, cx);
     }
+    #[cfg(windows)]
     dock::control::start_if_wanted(&s);
     // Win+E for the default file manager while no dock takes it (issue 44: Windows' newer Win+E skips the registry)
+    #[cfg(windows)]
     shell::keylayer::watch_main(cx);
     // the folder organizer's watchers (only if a rule runs by itself); not in helper processes
     organizer::init(cx);
@@ -653,6 +797,7 @@ pub(crate) fn restart(cx: &mut App) {
     let pid = std::process::id().to_string();
     std::thread::spawn(move || {
         rf_win::single_instance::send_to(&look::ipc::app_name(), &look::ipc::Msg::Quit.encode());
+        #[cfg(windows)]
         dock::control::stop_for_update();
         // (no folder: the new process opens the last session; its working directory is never the installation folder)
         let dir = std::env::temp_dir();
@@ -678,12 +823,19 @@ fn wait_for_the_old_one() {
     let Some(pid) = std::env::var(AFTER_EXIT_ENV).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { return };
     // (not inherited by what this process starts)
     unsafe { std::env::remove_var(AFTER_EXIT_ENV) };
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-    // SAFETY: a handle to wait on, closed right after
-    unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let _ = WaitForSingleObject(h, 10_000);
-            let _ = windows::Win32::Foundation::CloseHandle(h);
+    #[cfg(not(windows))]
+    {
+        rf_win::single_instance::wait_for_process(pid);
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+        // SAFETY: a handle to wait on, closed right after
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = WaitForSingleObject(h, 10_000);
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
         }
     }
 }
@@ -1035,6 +1187,7 @@ pub fn main() {
         std::process::exit(convert_table::run(&rest));
     }
     // `--shell-probe`: what the shell host finds, windowless and read-only, before anything else is done (see shell::probe)
+    #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some(shell::probe::ARG) {
         std::process::exit(shell::probe::run());
     }
@@ -1061,6 +1214,7 @@ pub fn main() {
         .init();
     start_mark("logging");
     // before any desktop of ours runs: Explorer's icons left hidden by a dock that was killed are shown again (issue 2782)
+    #[cfg(windows)]
     shell::cover::recover_explorer_icons();
     // `rustyfiles --shell-restart [--log=<filter>|--log=off]`: the running shell host (or dock) ends and starts again, the guard does not
     // count it as a crash; with `--log` the new one logs with that filter (kept in log-filter.txt until `--log=off`)
@@ -1075,6 +1229,7 @@ pub fn main() {
     // The start at sign-in: the dock first, before anything of the app's own is prepared (see `dock::control::start_early`). One
     // line in the log says how long after Explorer this process came, so that a slow sign-in can be read from the log afterwards.
     // Not for a test copy that runs beside the real app.
+    #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some(background::START_ARG) && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() {
         let age = rf_win::process_age_ms();
         let started = dock::control::start_early(&settings::Settings::load());
@@ -1092,6 +1247,7 @@ pub fn main() {
     // Only a start the user means (Velopack starts the app with no argument): never the background start, which a guard (or
     // Explorer) makes, and never a test copy.
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !std::env::args().nth(1).is_some_and(|a| a.starts_with("--")) {
+        #[cfg(windows)]
         std::thread::spawn(shell::lost_guard::restart_if_lost);
     }
 
@@ -1108,9 +1264,15 @@ pub fn main() {
     let pick = (std::env::args().nth(1).as_deref() == Some("--pick")).then(|| std::env::args().nth(2)).flatten();
     // `--bar-preview`: our taskbar, as an ordinary window (see taskbar_preview)
     // `--desktop-preview`: our desktop, as an ordinary window (see shell::desktop); treated like the bar preview everywhere below
+    #[cfg(windows)]
     let desktop_preview = std::env::args().nth(1).as_deref() == Some(shell::desktop::args::ARG);
+    #[cfg(not(windows))]
+    let desktop_preview = false;
     // `--switcher-preview`: our window switcher, shown once (see shell::switcher); also treated like the bar preview below
+    #[cfg(windows)]
     let switcher_preview = std::env::args().nth(1).as_deref() == Some(shell::switcher::ARG);
+    #[cfg(not(windows))]
+    let switcher_preview = false;
     let bar_preview = desktop_preview || switcher_preview || std::env::args().nth(1).as_deref() == Some("--bar-preview");
     // `--quick-search`: the quick search window, as its hotkey opens it (a shortcut of the
     // user's own can run this)
@@ -1121,7 +1283,10 @@ pub fn main() {
     // its new name, the shell host (see shell/): the one with the desktop cover, the shell mode and the probe.
     let dock = shell::is_host_arg(std::env::args().nth(1).as_deref());
     // `--snip`: our own screen snip and nothing else (see snip/): no window of the app, no forwarding to a running copy
+    #[cfg(windows)]
     let snip_only = snip::is_arg(std::env::args().nth(1).as_deref());
+    #[cfg(not(windows))]
+    let snip_only = false;
     // `--no-window`: the main app with no window, started by the dock so that its search has the file index (see search_pipe)
     let no_window = std::env::args().nth(1).as_deref() == Some(search_pipe::START_ARG);
     // the start at sign-in: no window (see background::START_ARG)
@@ -1234,8 +1399,13 @@ pub fn main() {
                     rf_win::default_fm::note_forward(&arg);
                     rf_win::handover::trace("main: handed to Explorer, this process ends");
                     rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
-                    let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
-                    return;
+                    // Windows has Explorer to hand a file or a place we do not list to. Linux has none:
+                    // the path is shown here instead (a file's folder with it selected, below).
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
+                        return;
+                    }
                 }
                 if shell_namespace {
                     return;
@@ -1359,6 +1529,7 @@ pub fn main() {
     // RUSTYFILES_MULTI_INSTANCE=1 skips forwarding (automated tests run several copies).
     let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || bar_preview || dock || snip_only;
     // the dock is a single instance of its own group: a second `--dock` greets the first and ends; the guard lives to the end
+    #[cfg(windows)]
     let dock_instance = if dock {
         match dock::acquire() {
             Some(held) => Some(held),
@@ -1371,6 +1542,7 @@ pub fn main() {
     } else {
         None
     };
+    #[cfg(windows)]
     let (_dock_guard, mut dock_messages) = match dock_instance {
         Some((guard, rx)) => (Some(guard), Some(rx)),
         None => (None, None),
@@ -1548,20 +1720,25 @@ pub fn main() {
         match pick.clone() {
             // started only to answer a dialog: no main window
             Some(pipe) => picker::begin(pipe, cx),
+            #[cfg(windows)]
             None if desktop_preview => {
                 let args: Vec<String> = std::env::args().skip(1).collect();
                 shell::desktop::open_preview(shell::desktop::args::parse(&args, std::env::var(shell::desktop::args::ENV_DIR).ok().as_deref()), cx)
             }
             // (when no window could be made the process would stay with nothing on the screen and no tray icon: it ends here)
+            #[cfg(windows)]
             None if switcher_preview => {
                 if !shell::switcher::open_preview(cx) {
                     cx.quit();
                 }
             }
+            #[cfg(windows)]
             None if bar_preview => taskbar_preview::open(cx),
             // the dock: three islands, no main window
+            #[cfg(windows)]
             None if dock => dock::run(dock_messages.take(), cx),
             // the screen snip alone: it ends by itself when it is over
+            #[cfg(windows)]
             None if snip_only => snip::run_standalone(cx),
             // started for the quick search only: no main window (it quits when that closes,
             // unless running in the background)
@@ -1696,7 +1873,9 @@ pub fn main() {
     });
     rf_win::handover::trace("main: event loop ended");
     // (the host's process says why it ended when no earlier line did)
+    #[cfg(windows)]
     shell::exits::after_run();
+    #[cfg(windows)]
     if dock::restart_requested() {
         restart_host_after_run();
     }
@@ -1733,5 +1912,13 @@ fn shell_restart_cli(rest: Vec<String>) -> i32 {
             }
         }
     }
-    if rf_win::single_instance::send_to(dock::control::APP, "restart") { 0 } else { 1 }
+    #[cfg(windows)]
+    {
+        if rf_win::single_instance::send_to(dock::control::APP, "restart") { 0 } else { 1 }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("the shell host is a Windows thing");
+        1
+    }
 }

@@ -78,6 +78,8 @@ pub mod bench {
         pub timed_out: bool,
         pub changes: Vec<f64>,
         pub process: String,
+        #[serde(default)]
+        pub processes: u32,
         #[serde(default, skip_serializing)]
         pub pid: u32,
     }
@@ -181,7 +183,7 @@ pub mod ctxmenu {
     use std::path::{Path, PathBuf};
     pub const MAX_DEFERRED: usize = 4;
 
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     pub struct ShellIcon {
         pub width: u32,
         pub height: u32,
@@ -258,6 +260,69 @@ pub mod ctxmenu {
     pub fn show_simple(_owner: isize, _pt: (i32, i32), _extras: &[ExtraItem]) -> Option<u32> {
         None
     }
+}
+
+pub mod cursor_blur {
+    //! The pointer's motion blur and shake to find: a Windows overlay helper. On Linux the settings
+    //! exist and the helper does nothing (the compositor draws the pointer).
+    pub const ARG: &str = "--cursor-blur";
+    pub const MIN_LENGTH: u8 = 10;
+    pub const MAX_LENGTH: u8 = 150;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Params {
+        pub opacity: u8,
+        pub length: u8,
+        pub min_speed: u8,
+        pub hide: bool,
+        pub hide_speed: u8,
+        pub blur: bool,
+        pub shake: bool,
+    }
+    impl Default for Params {
+        fn default() -> Self {
+            Params { opacity: 50, length: 25, min_speed: 29, hide: true, hide_speed: 30, blur: true, shake: false }
+        }
+    }
+    impl Params {
+        /// The line the settings are written as (`opacity=50 length=10 ...`).
+        pub fn line(&self) -> String {
+            format!(
+                "opacity={} length={} minspeed={} hide={} hidespeed={} blur={} shake={}",
+                self.opacity,
+                self.length,
+                self.min_speed,
+                u8::from(self.hide),
+                self.hide_speed,
+                u8::from(self.blur),
+                u8::from(self.shake)
+            )
+        }
+        /// One line of settings on top of `base`: unknown words are ignored and numbers clamped.
+        pub fn parse(line: &str, base: Params) -> Params {
+            let mut p = base;
+            for word in line.split_whitespace() {
+                let Some((key, value)) = word.split_once('=') else { continue };
+                let Ok(n) = value.trim().parse::<u32>() else { continue };
+                let n = n.min(255) as u8;
+                match key {
+                    "opacity" => p.opacity = n.min(100),
+                    "length" => p.length = n.clamp(MIN_LENGTH, MAX_LENGTH),
+                    "minspeed" => p.min_speed = n.min(200),
+                    "hide" => p.hide = n != 0,
+                    "hidespeed" => p.hide_speed = n.clamp(10, 120),
+                    "blur" => p.blur = n != 0,
+                    "shake" => p.shake = n != 0,
+                    _ => {}
+                }
+            }
+            p
+        }
+    }
+
+    /// The helper's own process: no window to draw the trail in here, so it ends at once.
+    pub fn helper_main() -> i32 { 0 }
+    pub fn restore_if_hidden() {}
 }
 
 pub mod default_fm {
@@ -345,11 +410,34 @@ pub mod default_fm {
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
     pub fn take_over_folders(exe: &str, classes: &str) -> anyhow::Result<()> { enable(exe, classes) }
+    /// Whether an argument is a Windows shell namespace ("::{...}", "shell:..."): the app hands those to Explorer.
+    pub fn is_shell_place(arg: &str) -> bool {
+        arg.starts_with("::{") || arg.to_ascii_lowercase().starts_with("shell:")
+    }
+    /// Opens a shell namespace in Explorer: no Explorer on Linux, so nothing is opened.
+    pub fn open_place_in_explorer(_arg: &str) -> bool { false }
 }
 
 pub mod desktop {
     pub mod cover {
         pub fn is_cover(_hwnd: isize) -> bool { false }
+        /// Brings our window forward: no desktop cover to step out of here.
+        pub fn activate(_hwnd: isize) {}
+        pub fn set_hot_regions(_regions: &[crate::dock::layout::Rect]) {}
+    }
+    pub mod binwatch {
+        use std::path::PathBuf;
+        /// The folders of the trash, for watching them (the bin's page follows what other programs delete too).
+        pub fn existing_bin_dirs() -> Vec<PathBuf> {
+            let Some(t) = rf_core::freedesktop_trash::Trash::from_env() else { return Vec::new() };
+            [t.files_dir(), t.info_dir()].into_iter().filter(|d| d.is_dir()).collect()
+        }
+    }
+    pub mod explorer_icons {
+        /// Where the record of Explorer's hidden desktop icons is kept (`shell::cover` writes it).
+        pub const RECORD_FILE: &str = "explorer-icons-hidden.txt";
+        /// Explorer's icons are hidden while our desktop covers it; there is no Explorer on Linux to give them back to.
+        pub fn show_back_now() -> bool { false }
     }
     pub mod regnotify {
         use std::sync::Arc;
@@ -419,6 +507,14 @@ pub mod dnd {
     }
     pub fn set_plain_drag(_mode: u8) {}
     pub fn sweep_drag_images() {}
+    /// Starts a drag whose paths are still being prepared. No drag is started here (GPUI's own handles dragging on Linux),
+    /// but the preparing thread is joined so nothing is left behind.
+    pub fn drag_out_deferred(_owner: isize, _ui_thread: u32, ready: std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>) -> anyhow::Result<DropEffect> {
+        std::thread::spawn(move || {
+            let _ = ready.join();
+        });
+        Ok(DropEffect(0))
+    }
 }
 
 pub mod dock {
@@ -449,11 +545,32 @@ pub mod dock {
         #[derive(Debug, Clone, Copy, Default)]
         pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
         impl Rect {
+            pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Rect { Rect { left, top, right, bottom } }
+            pub const fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { left: x, top: y, right: x + w, bottom: y + h } }
+            pub const fn width(&self) -> i32 { self.right - self.left }
+            pub const fn height(&self) -> i32 { self.bottom - self.top }
             pub fn contains(&self, x: i32, y: i32) -> bool {
                 x >= self.left && x < self.right && y >= self.top && y < self.bottom
             }
         }
+        pub const MARGIN_BOTTOM: f32 = 4.0;
+        pub const MIDDLE_HEIGHT: f32 = 72.0;
+        pub const SIDE_HEIGHT: f32 = 48.0;
+        pub const DEFAULT_RADIUS: f32 = 24.0;
+        pub const DOCK_PADDING: f32 = 12.0;
+        pub const ICON_GAP: f32 = 10.0;
+        pub const SEPARATOR_WIDTH: f32 = 1.0;
+        pub const HEADROOM: f32 = 12.0;
+        pub const RESERVED_HEIGHT: f32 = MIDDLE_HEIGHT + 2.0 * MARGIN_BOTTOM;
+        pub const LEFT_CENTRE_SPACE: f32 = 48.0;
+        pub fn px(logical: f32, scale: f32) -> i32 { (logical * scale).round() as i32 }
+        pub fn radius() -> f32 { DEFAULT_RADIUS }
         pub fn set_radius(_r: f32) {}
+        pub fn reserved_thickness(scale: f32) -> i32 { px(RESERVED_HEIGHT, scale) }
+        pub fn shadow_on() -> bool { false }
+        pub fn middle_width(icon_sizes: &[f32], separators: usize) -> f32 {
+            icon_sizes.iter().sum::<f32>() + ICON_GAP * (icon_sizes.len().saturating_add(separators).saturating_sub(1)) as f32 + 2.0 * DOCK_PADDING
+        }
     }
     pub mod magnify {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -483,6 +600,99 @@ pub mod dock {
             1.0 - (1.0 - x).powi(3)
         }
     }
+    pub mod thin {
+        pub const INTENT_SLACK: f32 = 5.0;
+        pub const INTENT_MS: u64 = 50;
+        /// Where the pointer rested, for the dock's "means it" rule: no global pointer is read here.
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub struct Intent {
+            rest: Option<(i32, i32, u64)>,
+        }
+        impl Intent {
+            /// One look at the pointer at `now` (ms) while it is in the area that makes a thin dock grow: true once it
+            /// has kept within `slack` px of one place for [`INTENT_MS`].
+            pub fn inside(&mut self, now: u64, x: i32, y: i32, slack: i32) -> bool {
+                match self.rest {
+                    Some((rx, ry, since)) if (x - rx).abs() <= slack && (y - ry).abs() <= slack => now.saturating_sub(since) >= INTENT_MS,
+                    _ => {
+                        self.rest = Some((x, y, now));
+                        false
+                    }
+                }
+            }
+            /// The pointer is not in that area (or the dock is grown already): the next coming is measured anew.
+            pub fn outside(&mut self) {
+                self.rest = None;
+            }
+        }
+        pub const THIN_HEIGHT: f32 = 48.0;
+        pub const THIN_ICON: f32 = 26.0;
+        /// The room the dock's toolbar reserves, thinner when the dock is thin.
+        pub fn reserved_thickness(unit: f32, thin: bool) -> i32 {
+            if thin { super::layout::px(THIN_HEIGHT + 2.0 * super::layout::MARGIN_BOTTOM, unit) } else { super::layout::reserved_thickness(unit) }
+        }
+    }
+    pub mod dragkeys {
+        /// Whether Escape is down: no system-wide key state is read here.
+        pub fn escape_down() -> bool { false }
+    }
+    pub mod fullscreen {
+        /// The apps whose full screen the dock ignores (`:` separated): only the Windows dock looks at this.
+        pub fn set_ignored_apps(_list: &str) {}
+        /// Whether the window is a screen-capture overlay: nothing to see here.
+        pub fn is_capture_overlay(_hwnd: isize) -> bool { false }
+    }
+    pub mod startapps {
+        /// Starts an application from the list: its desktop entry does it.
+        pub fn launch(app: &crate::apps::App) -> anyhow::Result<()> { crate::apps::launch(app) }
+    }
+    /// The dock's size factor (pure, from the size setting): 1.0 is the default, the range is a half to one and a half.
+    pub mod size {
+        pub fn sane(size: f32) -> f32 {
+            if size.is_finite() { size.clamp(0.5, 1.5) } else { 1.0 }
+        }
+        pub fn unit(scale: f32, size: f32) -> f32 { scale * sane(size) }
+    }
+    pub mod size_live {
+        //! The dock's size as a continuous value, in thousandths of the default (pure: the settings slider).
+        pub const MIN: u16 = 500;
+        pub const MAX: u16 = 1500;
+        pub const STEP: u16 = 50;
+        pub const DEFAULT: u16 = 1000;
+        /// The last position of the slider (positions are 0..=POSITIONS).
+        pub const POSITIONS: u8 = ((MAX - MIN) / STEP) as u8;
+
+        pub fn factor(permille: u16) -> f32 { f32::from(permille) / 1000.0 }
+        pub fn from_number(v: f64) -> u16 {
+            if v.is_nan() { return DEFAULT; }
+            (v * 1000.0).round().clamp(f64::from(MIN), f64::from(MAX)) as u16
+        }
+        pub fn clamp(permille: u16) -> u16 { permille.clamp(MIN, MAX) }
+        pub fn from_legacy_name(name: &str) -> Option<u16> {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "small" => Some(850),
+                "medium" => Some(DEFAULT),
+                "large" => Some(1200),
+                "xlarge" => Some(1400),
+                _ => None,
+            }
+        }
+        pub fn legacy_name(permille: u16) -> Option<&'static str> {
+            match permille {
+                850 => Some("small"),
+                DEFAULT => Some("medium"),
+                1200 => Some("large"),
+                1400 => Some("xlarge"),
+                _ => None,
+            }
+        }
+        pub fn position_of(permille: u16) -> u8 { ((clamp(permille) - MIN + STEP / 2) / STEP) as u8 }
+        pub fn at_position(position: u8) -> u16 { MIN + STEP * u16::from(position.min(POSITIONS)) }
+        pub fn percent_text(permille: u16, turkish: bool) -> String {
+            let percent = (u32::from(permille) + 5) / 10;
+            if turkish { format!("%{percent}") } else { format!("{percent}%") }
+        }
+    }
     pub mod startrecent {
         use std::path::PathBuf;
         pub fn recent_dir() -> Option<PathBuf> { None }
@@ -497,6 +707,83 @@ pub mod dock {
 }
 
 pub mod engine_guard {
+    //! The file engine: on Linux it is the app's own (rf-linux's ops), always there, so the
+    //! "needs the Windows shell" plans never refuse here.
+
+    /// The kinds of operation the shell engine does for the app.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Op {
+        Rename,
+        PermanentDelete,
+        RecycleDelete,
+        Copy,
+        Move,
+        RestoreFromBin,
+        DeleteFromBin,
+    }
+    impl Op {
+        pub fn what(self) -> &'static str {
+            match self {
+                Op::Rename => "Renaming",
+                Op::PermanentDelete => "Deleting some of these items",
+                Op::RecycleDelete => "Moving to the Recycle Bin",
+                Op::Copy => "This copy",
+                Op::Move => "This move",
+                Op::RestoreFromBin => "Restoring from the Recycle Bin",
+                Op::DeleteFromBin => "Deleting in the Recycle Bin",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Plan {
+        Shell,
+        Own,
+        Refuse,
+    }
+
+    pub fn plan(_op: Op, _shell_present: bool) -> Plan { Plan::Own }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct NoShellEngine {
+        pub op: Op,
+    }
+    impl std::fmt::Display for NoShellEngine {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} needs the Windows shell (Explorer), and no shell is running. Nothing was changed.", self.op.what())
+        }
+    }
+    impl std::error::Error for NoShellEngine {}
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PartlyDone {
+        pub op: Op,
+        pub left: Option<usize>,
+    }
+    impl std::fmt::Display for PartlyDone {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let items = match self.left {
+                Some(1) => "1 item".to_string(),
+                Some(n) => format!("{n} items"),
+                None => "Some items".to_string(),
+            };
+            write!(f, "{items} could not be done ({}); the rest was done.", self.op.what())
+        }
+    }
+    impl std::error::Error for PartlyDone {}
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EngineStalled {
+        pub op: Op,
+        pub waited: std::time::Duration,
+    }
+    impl std::fmt::Display for EngineStalled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "The file engine did not start within {} s ({}).", self.waited.as_secs(), self.op.what())
+        }
+    }
+    impl std::error::Error for EngineStalled {}
+
     pub fn shell_present() -> bool { true }
     pub fn not_run_without_shell(_name: &str) -> bool { false }
 }
@@ -509,6 +796,8 @@ pub mod everything {
     pub fn available() -> bool { false }
     pub fn folder_sizes(_dirs: &[PathBuf]) -> HashMap<PathBuf, u64> { HashMap::new() }
     pub fn forget(_parent: &Path) {}
+    /// Everything is a Windows index; the name index of this app is `indexer` instead: nothing here.
+    pub fn search(_pattern: &str, _dirs_only: bool, _max: usize) -> Vec<(PathBuf, bool)> { Vec::new() }
 }
 
 pub mod explorer_catch {
@@ -565,6 +854,9 @@ pub mod ftp {
 }
 
 pub mod glass {
+    //! The see-through glass is drawn by the Windows compositor (rf-glass). On Linux the window is
+    //! transparent where the app draws nothing (GPUI's window) and the compositor blurs it: these
+    //! keep the API and do nothing.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub enum CaptureMode { #[default] Off, Affinity, Legacy }
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -577,18 +869,75 @@ pub mod glass {
         pub saturation: f32,
     }
     impl LookParams {
-        pub const DEFAULT: Self = Self { frost: 0.0, tint: 0.0, refraction: 0.0, saturation: 1.0 };
+        /// The shipped look (what the settings start with).
+        pub const DEFAULT: Self = Self { frost: 52.0, tint: 50.0, refraction: 67.0, saturation: 62.0 };
     }
+
+    /// A soft shadow outside a shaped glass (`rf-glass`'s).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Shadow {
+        pub opacity: f32,
+        pub dy: f32,
+        pub blur: f32,
+    }
+    impl Shadow {
+        pub const SOFT: Shadow = Shadow { opacity: 0.26, dy: 4.0, blur: 22.0 };
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct GlassOptions {
+        pub dark: bool,
+        pub radius_px: Option<f32>,
+        pub cut_corners: bool,
+        pub shape: Option<[f32; 4]>,
+        pub shadow: Option<Shadow>,
+    }
+    impl GlassOptions {
+        pub const fn window(dark: bool) -> GlassOptions {
+            GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Default)]
+    pub struct GlassEffects {
+        pub rim_edges: [f32; 4],
+        pub clip_rect: Option<[f32; 4]>,
+        pub opacity: f32,
+        pub acrylic: f32,
+        pub blur_under: f32,
+        pub blur_under_dark: f32,
+    }
+
+    /// How many lenses a window can have at once (slots 0 to 7).
+    pub const MAX_LENSES: usize = 8;
+
+    /// A piece of clear glass on a window's glass (the selected row's pill).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct LensSpec {
+        pub key: u64,
+        pub rect: [f32; 4],
+        pub clip: [f32; 4],
+        pub radius: f32,
+    }
+
     pub fn capture_mode() -> CaptureMode { CaptureMode::Off }
     pub fn state(_hwnd: isize) -> GlassState { GlassState::Off }
     pub fn attach(_hwnd: isize, _dark: bool) -> bool { false }
+    pub fn attach_with(_hwnd: isize, _opts: GlassOptions) -> bool { false }
     pub fn detach(_hwnd: isize) {}
     pub fn set_dark(_hwnd: isize, _dark: bool) {}
+    pub fn set_options(_hwnd: isize, _opts: GlassOptions) {}
+    pub fn set_effects(_hwnd: isize, _effects: GlassEffects) {}
     pub fn set_look(_look: LookParams) {}
     pub fn set_freezable(_hwnd: isize, _on: bool) {}
     pub fn set_freeze_when_behind(_on: bool) {}
     pub fn set_flat_maximized(_on: bool) {}
     pub fn pointer_over(_hwnd: isize) {}
+    pub fn set_lens(_hwnd: isize, _slot: u8, _lens: Option<LensSpec>, _animate: bool) {}
+    pub fn set_rim_cap(_hwnd: isize, _cap: Option<f32>) {}
+    pub fn lift_leftover_exclusion(_hwnd: isize) {}
+    pub fn set_tint_opacity_override(_opacity: Option<f32>) {}
+    pub fn exclude_from_capture(_hwnd: isize, _on: bool) {}
 }
 
 pub mod hotkey {
@@ -605,6 +954,8 @@ pub mod hotkey {
     impl std::error::Error for HotkeyError {}
     pub fn set_handler(_f: impl Fn() + Send + 'static) {}
     pub fn set(_keys: Option<&str>) -> Result<(), HotkeyError> { Ok(()) }
+    pub fn set_second_handler(_f: impl Fn() + Send + 'static) {}
+    pub fn set_second(_keys: Option<&str>) -> Result<(), HotkeyError> { Ok(()) }
 }
 
 pub mod indexer {
@@ -618,7 +969,18 @@ pub mod indexer {
     pub fn network_roots() -> Vec<PathBuf> { Vec::new() }
     pub fn roots_for_letters(_letters: &[String]) -> Vec<PathBuf> { Vec::new() }
     pub fn running() -> bool { false }
+    pub fn entries_so_far() -> Vec<(PathBuf, usize)> { Vec::new() }
     pub fn search(_query: &str, _under: &Path, _include_hidden: bool, _max: usize) -> Option<Vec<PathBuf>> { None }
+    pub fn search_ranked_entries(
+        _pattern: &str,
+        _under: &Path,
+        _include_hidden: bool,
+        _dirs_only: bool,
+        _max: usize,
+        _rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+    ) -> Option<Vec<(i32, PathBuf, bool)>> {
+        None
+    }
     pub fn search_ranked(_query: &str, _under: &Path, _include_hidden: bool, _max: usize, _rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> { None }
     pub fn release_drive(_letter: char) -> usize { 0 }
 }
@@ -695,7 +1057,46 @@ pub mod menu_theme {
     pub fn set_wanted(_dark: Option<bool>) {}
 }
 
-pub mod mft {}
+pub mod mft {
+    //! NTFS's master file table: a Windows volume's, read by the administrator helper. Linux has
+    //! no MFT (and no helper), so the types exist for the shared code and the table stays empty.
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Name {
+        pub parent: u64,
+        pub name: String,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Record {
+        pub number: u64,
+        pub seq: u16,
+        pub base: Option<u64>,
+        pub dir: bool,
+        pub names: Vec<Name>,
+        pub size: u64,
+        pub has_size: bool,
+        pub attrs: u32,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Link;
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Entry;
+
+    #[derive(Debug, Clone, Default)]
+    pub struct Table {
+        pub entries: Vec<Entry>,
+        pub links: Vec<Link>,
+        pub dir_security: Vec<(u32, u32)>,
+    }
+
+    impl Table {
+        /// Adds a parsed record (in any order): nothing to add to, here.
+        pub fn add(&mut self, _r: Record) {}
+    }
+}
 
 pub mod nameindex {
     use std::path::PathBuf;
@@ -761,6 +1162,17 @@ pub mod network {
         assert_eq!(wifi_rate("Connected to x\n\trx bitrate: 150.0 MBit/s\n\ttx bitrate: 135.0 MBit/s MCS 6\n"), Some(135));
         assert_eq!(wifi_rate("Not connected.\n"), None);
     }
+    /// Where a folder the network refused for lack of a sign-in can be signed in to. On Linux the
+    /// network is mounted (gvfs, sshfs, nfs...): there is no Windows connection to sign in to.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum SignInPlace {
+        Drive(char),
+        Share(String),
+    }
+    pub fn sign_in_place(_path: &Path) -> Option<SignInPlace> { None }
+    pub fn sign_in_wanted(_path: &Path, _text: &str) -> bool { false }
+    pub fn sign_in(_place: &SignInPlace) -> bool { false }
+
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { Vec::new() }
     pub fn map_drive_dialog(_owner: isize) {}
     pub fn disconnect_drive_dialog(_owner: isize) {}
@@ -818,31 +1230,44 @@ pub mod preview_host {
         EmptyKey { ext: String },
         Unregistered { ext: String, clsid: String },
     }
+
+    /// Win32's RECT, the shape the hole list is given in.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct RECT {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    pub fn media_set_sound(_volume: f32, _muted: bool) {}
+    pub fn host_exists() -> bool { false }
+    pub fn set_holes(_holes: Vec<RECT>) {}
     pub fn handler_for(_path: &Path) -> Option<u32> { None }
     pub fn lookup_handler(_path: &Path) -> HandlerLookup { HandlerLookup::None }
     pub fn is_playable(_path: &Path) -> bool { false }
     pub fn mf_decodes(_codec: &str) -> bool { false }
     pub fn begin_show(_hwnd: isize) -> u64 { 0 }
-    pub fn show_gen(_epoch: u64, _hwnd: isize, _path: &Path, _rect: [i32; 4], _colors: &Colors) -> bool { false }
-    pub fn reposition(_rect: [i32; 4]) {}
+    pub fn show_gen(_epoch: u64, _hwnd: isize, _path: &Path, _rect: RECT, _colors: &Colors) -> bool { false }
+    pub fn reposition(_rect: RECT) {}
     pub fn hide() {}
     pub fn release_paths(_paths: &[std::path::PathBuf], _limit: std::time::Duration) -> bool { true }
     pub fn detach_for_hide() {}
     pub fn detach_from(_hwnd: isize) {}
     pub fn set_media_events(_cb: impl Fn(MediaEvent) + Send + 'static) {}
-    pub fn media_play(_hwnd: isize, _path: &Path, _rect: Option<[i32; 4]>) {}
-    pub fn media_play_from(_hwnd: isize, _path: &Path, _rect: Option<[i32; 4]>, _from: Option<f64>) {}
+    pub fn media_play(_hwnd: isize, _path: &Path, _rect: Option<RECT>) {}
+    pub fn media_play_from(_hwnd: isize, _path: &Path, _rect: Option<RECT>, _from: Option<f64>) {}
     pub fn media_pause() {}
     pub fn media_toggle() -> Option<bool> { None }
     pub fn media_seek(_fraction: f64) {}
-    pub fn media_reposition(_rect: [i32; 4]) {}
+    pub fn media_reposition(_rect: RECT) {}
     pub fn media_state() -> Option<MediaState> { None }
 }
 
 pub mod propcols {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use rf_core::propcols::{PropCell, PropKind};
 
@@ -866,6 +1291,23 @@ pub mod propcols {
 
     pub trait PropSource: Send + Sync {
         fn read(&self, path: &Path, names: &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail>;
+    }
+
+    /// A source for tests: an answer function, and how many times it was asked.
+    pub struct FakeSource {
+        answer: Box<dyn Fn(&Path, &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail> + Send + Sync>,
+        pub calls: std::sync::atomic::AtomicUsize,
+    }
+    impl FakeSource {
+        pub fn new(answer: impl Fn(&Path, &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail> + Send + Sync + 'static) -> Self {
+            Self { answer: Box::new(answer), calls: std::sync::atomic::AtomicUsize::new(0) }
+        }
+    }
+    impl PropSource for FakeSource {
+        fn read(&self, path: &Path, names: &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (self.answer)(path, names)
+        }
     }
 
     pub struct SystemSource;
@@ -892,24 +1334,174 @@ pub mod propcols {
         pub result: Result<Vec<PropCell>, ReadFail>,
     }
 
-    pub struct ReadQueue;
-    impl ReadQueue {
-        pub fn new(_src: Arc<dyn PropSource>, _sink: impl Fn(Done) + Send + Sync + 'static) -> Self { Self }
-        pub fn replace(&self, _names: Arc<[Arc<str>]>, _jobs: Vec<QueueJob>) {}
-        pub fn clear(&self) {}
-        pub fn waiting(&self) -> usize { 0 }
-        pub fn paused(&self) -> bool { false }
+    /// How long a stalled queue reads nothing.
+    pub const STALL_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    struct QueueState {
+        jobs: std::collections::VecDeque<QueueJob>,
+        names: Arc<[Arc<str>]>,
+        quit: bool,
+        paused_until: Option<std::time::Instant>,
+        running: bool,
+        current: Option<PathBuf>,
     }
+
+    struct QueueShared {
+        state: std::sync::Mutex<QueueState>,
+        wake: std::sync::Condvar,
+    }
+
+    /// The files the visible rows of a list want, read one after another on a thread of its own. A
+    /// new request replaces what has not started yet (rows that scrolled away are not read); the
+    /// file being read is finished. The thread starts with the first job and ends when the queue is
+    /// dropped.
+    pub struct ReadQueue {
+        src: Arc<dyn PropSource>,
+        sink: Arc<dyn Fn(Done) + Send + Sync>,
+        shared: Arc<QueueShared>,
+    }
+
+    impl ReadQueue {
+        /// `sink` gets every answer, on the queue's thread.
+        pub fn new(src: Arc<dyn PropSource>, sink: impl Fn(Done) + Send + Sync + 'static) -> Self {
+            let shared = Arc::new(QueueShared {
+                state: std::sync::Mutex::new(QueueState {
+                    jobs: std::collections::VecDeque::new(),
+                    names: Arc::from(Vec::new()),
+                    quit: false,
+                    paused_until: None,
+                    running: false,
+                    current: None,
+                }),
+                wake: std::sync::Condvar::new(),
+            });
+            Self { src, sink: Arc::new(sink), shared }
+        }
+
+        /// Replaces the waiting jobs. Does nothing while the queue is paused after a stall.
+        pub fn replace(&self, names: Arc<[Arc<str>]>, jobs: Vec<QueueJob>) {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.paused_until.is_some_and(|t| std::time::Instant::now() < t) {
+                return;
+            }
+            st.paused_until = None;
+            st.names = names;
+            let current = st.current.clone();
+            st.jobs = jobs.into_iter().filter(|j| Some(&j.path) != current.as_ref()).collect();
+            let start = !st.running && !st.jobs.is_empty();
+            if start {
+                st.running = true;
+            }
+            drop(st);
+            if start {
+                let (src, sink, shared) = (self.src.clone(), self.sink.clone(), self.shared.clone());
+                let spawned = std::thread::Builder::new().name("rf-propread".into()).spawn(move || run_queue(src, sink, shared));
+                if spawned.is_err() {
+                    self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+                }
+            } else {
+                self.shared.wake.notify_one();
+            }
+        }
+
+        /// Drops every waiting job.
+        pub fn clear(&self) {
+            self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.clear();
+        }
+
+        /// Jobs waiting (the one being read is not counted).
+        pub fn waiting(&self) -> usize {
+            self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.len()
+        }
+
+        /// Whether the queue is paused after a stall.
+        pub fn paused(&self) -> bool {
+            self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).paused_until.is_some_and(|t| std::time::Instant::now() < t)
+        }
+    }
+
+    impl Drop for ReadQueue {
+        fn drop(&mut self) {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.quit = true;
+            st.jobs.clear();
+            drop(st);
+            self.shared.wake.notify_all();
+        }
+    }
+
+    fn run_queue(src: Arc<dyn PropSource>, sink: Arc<dyn Fn(Done) + Send + Sync>, shared: Arc<QueueShared>) {
+        let mut strikes = 0;
+        loop {
+            let (job, names) = {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if st.quit {
+                        st.running = false;
+                        return;
+                    }
+                    if let Some(j) = st.jobs.pop_front() {
+                        st.current = Some(j.path.clone());
+                        break (j, st.names.clone());
+                    }
+                    // idle: wait for work, and leave for good when nobody asks for a minute
+                    let (guard, timeout) = shared.wake.wait_timeout(st, std::time::Duration::from_secs(60)).unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    if timeout.timed_out() && st.jobs.is_empty() {
+                        st.running = false;
+                        return;
+                    }
+                }
+            };
+            let result = src.read(&job.path, &names);
+            if result == Err(ReadFail::Timeout) {
+                strikes += 1;
+            } else {
+                strikes = 0;
+            }
+            sink(Done { job, names, result });
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.current = None;
+            if strikes >= STRIKES {
+                strikes = 0;
+                st.jobs.clear();
+                st.paused_until = Some(std::time::Instant::now() + STALL_PAUSE);
+            }
+        }
+    }
+
+    /// The comment column's property name (the same canonical name Windows uses).
+    pub const COMMENT: &str = "System.Comment";
 
     pub fn list_properties(_which: Listing) -> Vec<PropInfo> { Vec::new() }
     pub fn describe(names: &[Arc<str>]) -> Vec<Option<PropInfo>> { vec![None; names.len()] }
+    /// Consecutive timeouts after which a batch is given up on.
+    pub const STRIKES: usize = 3;
+
     pub fn read_batch<T>(
-        _src: &dyn PropSource,
-        _jobs: impl IntoIterator<Item = (T, PathBuf)>,
-        _names: &[Arc<str>],
-        _cancel: &AtomicBool,
-        _on_result: impl FnMut(T, Result<Vec<PropCell>, ReadFail>),
+        src: &dyn PropSource,
+        jobs: impl IntoIterator<Item = (T, PathBuf)>,
+        names: &[Arc<str>],
+        cancel: &AtomicBool,
+        mut on_result: impl FnMut(T, Result<Vec<PropCell>, ReadFail>),
     ) -> BatchEnd {
+        let mut strikes = 0;
+        for (tag, path) in jobs {
+            if cancel.load(Ordering::Relaxed) {
+                return BatchEnd::Cancelled;
+            }
+            let r = src.read(&path, names);
+            if r == Err(ReadFail::Timeout) {
+                strikes += 1;
+                on_result(tag, r);
+                if strikes >= STRIKES {
+                    return BatchEnd::Stalled;
+                }
+            } else {
+                strikes = 0;
+                on_result(tag, r);
+            }
+        }
         BatchEnd::Finished
     }
 }
@@ -1097,6 +1689,9 @@ pub mod shell_switch {
     pub fn is_on(_guard: &Path) -> bool { false }
     pub fn set(_guard: &Path, _on: bool) -> anyhow::Result<()> { Ok(()) }
     pub fn guard_next_to(_exe: &Path) -> Option<PathBuf> { None }
+    /// Our shell host is a Windows program (the Explorer replacement): no runtime for it here.
+    pub fn has_shell_app_runtime() -> bool { false }
+    pub fn undo_for_uninstall() -> bool { false }
 }
 
 pub mod shell_window {
@@ -1141,15 +1736,44 @@ pub mod shellfolder {
 pub mod shellhost {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ShellMode {
-        Explorer,
+        /// Another program owns the shell window: the app runs beside it.
+        Beside,
+        /// We are, or would be, the shell.
         Shell,
+    }
+    impl ShellMode {
+        pub fn name(self) -> &'static str {
+            match self {
+                ShellMode::Beside => "beside",
+                ShellMode::Shell => "shell",
+            }
+        }
+        pub fn parse(s: &str) -> Option<ShellMode> {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "beside" => Some(ShellMode::Beside),
+                "shell" => Some(ShellMode::Shell),
+                _ => None,
+            }
+        }
     }
     pub mod mode {
         use super::ShellMode;
-        pub fn detect() -> ShellMode { ShellMode::Explorer }
+        /// There is no Windows shell window to look at: the app runs beside whatever the desktop is.
+        pub fn detect() -> ShellMode { ShellMode::Beside }
     }
     pub mod ready {
         pub const VAR: &str = "RUSTYFILES_SHELL_READY_EVENT";
+    }
+    pub mod appcmd {
+        /// Who answers Windows' app commands (media keys): Explorer, another shell, or nobody.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Shell {
+            Explorer,
+            Foreign,
+            Nobody,
+        }
+        /// There is no Windows shell window on Linux: nobody answers, so the app does.
+        pub fn shell_now() -> Shell { Shell::Nobody }
     }
 }
 
@@ -1219,10 +1843,50 @@ pub mod sound {
 pub mod startup {}
 
 pub mod statepipe {
+    //! The app's state for scripts (`rustyfiles --state`): a Unix socket in $XDG_RUNTIME_DIR that the running
+    //! app answers on, one line of JSON per question. Only this user can connect (0600).
+
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::time::Duration;
-    pub fn pipe_name() -> String { String::new() }
-    pub fn serve(_answer: impl Fn() -> String + Send + 'static) -> bool { false }
-    pub fn ask(_wait: Duration) -> Option<String> { None }
+
+    fn path() -> std::path::PathBuf {
+        crate::handover::socket_path(&format!("{}-state", crate::single_instance::instance_name()))
+    }
+
+    /// The pipe's name: the socket's path.
+    pub fn pipe_name() -> String { path().to_string_lossy().into_owned() }
+
+    /// Answers every asker with `answer()`, on a thread of its own; false when the socket cannot be made.
+    pub fn serve(answer: impl Fn() -> String + Send + 'static) -> bool {
+        let p = path();
+        let _ = std::fs::remove_file(&p);
+        let Ok(listener) = UnixListener::bind(&p) else { return false };
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        std::thread::Builder::new()
+            .name("rf-statepipe".into())
+            .spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let text = answer();
+                    let _ = stream.write_all(text.as_bytes());
+                    let _ = stream.write_all(b"\n");
+                }
+            })
+            .is_ok()
+    }
+
+    /// Asks the running app, waiting at most `wait` for the answer.
+    pub fn ask(wait: Duration) -> Option<String> {
+        let mut s = UnixStream::connect(path()).ok()?;
+        s.set_read_timeout(Some(wait)).ok()?;
+        s.set_write_timeout(Some(wait)).ok()?;
+        s.write_all(b"state\n").ok()?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).ok()?;
+        let line = line.trim_end().to_string();
+        (!line.is_empty()).then_some(line)
+    }
 }
 
 pub mod stayup {}
@@ -1250,8 +1914,16 @@ pub mod syncroots {
         pub name: String,
         pub path: PathBuf,
     }
+    impl SyncRoot {
+        /// The shell item ("::{...}") Explorer shows it as, when it has one: not here.
+        pub fn shell_item(&self) -> Option<String> { None }
+    }
     pub fn list() -> Vec<SyncRoot> { Vec::new() }
     pub fn pinned_folders() -> Vec<SyncRoot> { Vec::new() }
+    /// The pinned ones that are not among `roots` (a folder listed twice is shown once).
+    pub fn without_root_items(pinned: Vec<SyncRoot>, roots: &[SyncRoot]) -> Vec<SyncRoot> {
+        pinned.into_iter().filter(|p| !roots.iter().any(|r| r.path == p.path)).collect()
+    }
 }
 
 pub mod sysparams {
@@ -1261,7 +1933,9 @@ pub mod sysparams {
 }
 
 pub mod sysstatus {}
-pub mod taskbar_autohide {}
+pub mod taskbar_autohide {
+    pub fn release(_dir: &std::path::Path) {}
+}
 pub mod taskbar_hide {}
 
 pub mod taskbar_progress {
@@ -1270,7 +1944,32 @@ pub mod taskbar_progress {
     pub fn set(_hwnd: isize, _state: State) {}
 }
 
-pub mod tasklist {}
+pub mod tasklist {
+    use std::path::PathBuf;
+
+    /// How a window asks to be started again when the program that owns it is not the one to start.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Relaunch {
+        pub program: PathBuf,
+        pub args: String,
+        pub display_name: Option<String>,
+    }
+
+    /// The processes of a program that have a taskbar window: none is looked for here.
+    pub fn processes_with_task_windows(_exe: &std::path::Path) -> Vec<u32> { Vec::new() }
+
+    /// One taskbar button's window.
+    #[derive(Clone, Debug, Default)]
+    pub struct Task {
+        pub hwnd: isize,
+        pub title: String,
+        pub pid: u32,
+        pub exe: Option<PathBuf>,
+        pub app_id: Option<String>,
+        pub minimized: bool,
+        pub relaunch: Option<Relaunch>,
+    }
+}
 pub mod toasts {}
 
 pub mod tray {
@@ -1451,21 +2150,182 @@ pub mod duplicates {
 
     pub struct DupScan {
         progress: Arc<Progress>,
-        outcome: Option<Outcome>,
+        outcome: Arc<std::sync::Mutex<Option<Outcome>>>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     }
     impl DupScan {
-        pub fn start(_tree: Arc<DiskTree>, _under: u32, _min: u64) -> DupScan {
+        /// Walks `under` (an entry of `tree`) on a thread of its own: files of one size are
+        /// hashed, and those of one content become a group. Files under `min` bytes (and empty
+        /// ones) are not looked at.
+        pub fn start(tree: Arc<DiskTree>, under: u32, min: u64) -> DupScan {
             let progress = Arc::new(Progress::default());
-            progress.phase.store(Phase::Done as u8, Ordering::Relaxed);
-            DupScan { progress, outcome: Some(Outcome::default()) }
+            let outcome = Arc::new(std::sync::Mutex::new(None));
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (p, o, c) = (progress.clone(), outcome.clone(), cancel.clone());
+            let _ = std::thread::Builder::new().name("rf-duplicates".into()).spawn(move || {
+                let out = scan(&tree, under, min, &p, &c);
+                p.phase.store(Phase::Done as u8, Ordering::Relaxed);
+                *o.lock().unwrap() = Some(out);
+            });
+            DupScan { progress, outcome, cancel }
         }
         pub fn progress(&self) -> &Progress { &self.progress }
-        pub fn take(&self) -> Option<Outcome> { self.outcome.clone() }
-        pub fn cancel(&self) {}
+        pub fn take(&self) -> Option<Outcome> { self.outcome.lock().unwrap().clone() }
+        pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed); }
+    }
+
+    fn stopped(cancel: &std::sync::atomic::AtomicBool) -> bool {
+        cancel.load(Ordering::Relaxed)
+    }
+
+    fn scan(tree: &DiskTree, under: u32, min: u64, progress: &Progress, cancel: &std::sync::atomic::AtomicBool) -> Outcome {
+        use std::collections::HashMap;
+        let mut out = Outcome::default();
+        // one entry per file: (path, modified, (device, inode))
+        let mut by_size: HashMap<u64, Vec<(PathBuf, u64, (u64, u64))>> = HashMap::new();
+        let mut stack = vec![under];
+        while let Some(id) = stack.pop() {
+            if stopped(cancel) {
+                out.cancelled = true;
+                return out;
+            }
+            for c in tree.children(id) {
+                if tree.is_dir(c) {
+                    stack.push(c);
+                    continue;
+                }
+                let size = tree.size(c);
+                if size < min || size == 0 {
+                    continue;
+                }
+                let path = tree.path(c);
+                let Ok(md) = std::fs::metadata(&path) else {
+                    out.skipped += 1;
+                    continue;
+                };
+                use std::os::unix::fs::MetadataExt as _;
+                let modified = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+                by_size.entry(size).or_default().push((path, modified, (md.dev(), md.ino())));
+            }
+        }
+        let same_size = || by_size.values().filter(|v| v.len() > 1);
+        progress.files_total.store(same_size().map(|v| v.len() as u64).sum(), Ordering::Relaxed);
+        progress.bytes_total.store(same_size().flatten().map(|e| tree_size(&e.0)).sum(), Ordering::Relaxed);
+        progress.phase.store(Phase::Whole as u8, Ordering::Relaxed);
+
+        let mut groups = Vec::new();
+        for (size, files) in by_size {
+            if files.len() < 2 {
+                continue;
+            }
+            let mut by_hash: HashMap<String, Vec<(PathBuf, u64, (u64, u64))>> = HashMap::new();
+            for (path, modified, ino) in files {
+                if stopped(cancel) {
+                    out.cancelled = true;
+                    return out;
+                }
+                match hash_file(&path, cancel) {
+                    Ok(h) => {
+                        progress.files_done.fetch_add(1, Ordering::Relaxed);
+                        progress.bytes_done.fetch_add(size, Ordering::Relaxed);
+                        by_hash.entry(h).or_default().push((path, modified, ino));
+                    }
+                    Err(_) => out.skipped += 1,
+                }
+            }
+            for (_, list) in by_hash {
+                // hard links of one file are one file: the first path keeps the others as links
+                let mut by_inode: HashMap<(u64, u64), Vec<(PathBuf, u64)>> = HashMap::new();
+                for (path, modified, ino) in list {
+                    by_inode.entry(ino).or_default().push((path, modified));
+                }
+                let files: Vec<Dup> = by_inode
+                    .into_values()
+                    .map(|mut v| {
+                        v.sort();
+                        let (path, modified) = v.remove(0);
+                        Dup { path, modified, links: v.into_iter().map(|(p, _)| p).collect(), protected: false }
+                    })
+                    .collect();
+                if files.len() >= 2 {
+                    groups.push(Group { size, files });
+                }
+            }
+        }
+        groups.sort_by(|a, b| b.wasted().cmp(&a.wasted()).then_with(|| a.files[0].path.cmp(&b.files[0].path)));
+        out.groups = groups;
+        out
+    }
+
+    fn tree_size(p: &Path) -> u64 {
+        std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// MD5 of the file's bytes, a chunk at a time (a cancel stops it).
+    fn hash_file(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path)?;
+        let mut h = md5::Md5::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            if stopped(cancel) {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            use md5::Digest as _;
+            h.update(&buf[..n]);
+        }
+        use md5::Digest as _;
+        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
     pub fn unchanged(_path: &Path, _size: u64, _modified: u64) -> bool { false }
     pub fn readers_for(_root: &Path) -> usize { 1 }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::diskusage::{DiskTree, Progress};
+
+        #[test]
+        fn files_of_one_content_are_grouped_and_hard_links_are_kept_aside() {
+            let root = std::env::temp_dir().join(format!("rf-linux-dupes-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("a")).unwrap();
+            std::fs::write(root.join("one.txt"), b"same").unwrap();
+            std::fs::write(root.join("a/two.txt"), b"same").unwrap();
+            std::fs::write(root.join("a/three.txt"), b"other").unwrap();
+            std::fs::write(root.join("unique.txt"), b"alone").unwrap();
+            std::fs::hard_link(root.join("one.txt"), root.join("hard.txt")).unwrap();
+            let tree = Arc::new(DiskTree::build(&root, &std::sync::atomic::AtomicBool::new(false), &Progress::default()));
+            let scan = DupScan::start(tree, 0, 1);
+            let mut got = None;
+            for _ in 0..500 {
+                if let Some(o) = scan.take() {
+                    got = Some(o);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let out = got.expect("the scan finished");
+            assert!(!out.cancelled);
+            assert_eq!(out.groups.len(), 1, "{:?}", out.groups);
+            let g = &out.groups[0];
+            assert_eq!((g.size, g.files.len()), (4, 2), "one.txt (with hard.txt as its link) and a/two.txt");
+            let with_links = g.files.iter().find(|d| !d.links.is_empty()).unwrap();
+            let mut linked = vec![with_links.path.clone()];
+            linked.extend(with_links.links.iter().cloned());
+            linked.sort();
+            let mut want = vec![root.join("one.txt"), root.join("hard.txt")];
+            want.sort();
+            assert_eq!(linked, want, "the two hard links of one file are one entry");
+            assert_eq!(g.wasted(), 4, "one copy is kept");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
 }
 
 /// Pictures on Linux: the source is decoded here (the `image` crate covers the formats this
@@ -1565,6 +2425,30 @@ pub mod convert {
                 break;
             }
             let result = picture(source, format, options);
+            let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            progress(i as u32 + 1, total, &name);
+            out.push(Outcome { source: source.clone(), result });
+        }
+        out
+    }
+
+    /// [`pictures`] with any per-file conversion: `convert` is given each source and gives its new file (or why not).
+    /// One file after another; `progress(done, total, name)` as each ends, and a cancel stops the files not yet begun.
+    pub fn pictures_with(
+        sources: &[PathBuf],
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u32, u32, &str) + Sync),
+        convert: &(dyn Fn(&Path) -> anyhow::Result<PathBuf> + Sync + std::panic::RefUnwindSafe),
+    ) -> Vec<Outcome> {
+        let total = sources.len() as u32;
+        let mut out = Vec::with_capacity(sources.len());
+        for (i, source) in sources.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            // a decoder that panics on a broken file ends that file, not the batch
+            let result = std::panic::catch_unwind(|| convert(source))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the file could not be read as a picture")));
             let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             progress(i as u32 + 1, total, &name);
             out.push(Outcome { source: source.clone(), result });
@@ -1690,18 +2574,156 @@ pub mod convert {
 }
 
 pub mod convert_audio {
+    use std::io::BufWriter;
     use std::path::{Path, PathBuf};
+    use rf_convert::audio::{AudioReader, FlacSink, PcmSink, WavSink, output_bits, plain_output, transcode};
+    use rf_convert::mp3::Mp3Encoder;
     use rf_convert::{AudioFormat, AudioOptions};
 
+    /// The MP3 encoder behind [`PcmSink`]: the interleaved samples are split into channels, as it takes them.
+    struct Mp3Sink {
+        encoder: Mp3Encoder,
+        out: BufWriter<std::fs::File>,
+        channels: usize,
+    }
+
+    impl PcmSink for Mp3Sink {
+        fn write(&mut self, interleaved: &[f32]) -> anyhow::Result<()> {
+            use std::io::Write as _;
+            let ch = self.channels;
+            let mut planar: Vec<Vec<f32>> = vec![Vec::with_capacity(interleaved.len() / ch); ch];
+            for frame in interleaved.chunks_exact(ch) {
+                for (c, s) in frame.iter().enumerate() {
+                    planar[c].push(*s);
+                }
+            }
+            let slices: Vec<&[f32]> = planar.iter().map(Vec::as_slice).collect();
+            let bytes = self.encoder.encode(&slices);
+            self.out.write_all(&bytes)?;
+            Ok(())
+        }
+        fn finish(mut self: Box<Self>) -> anyhow::Result<()> {
+            use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+            let bytes = self.encoder.finish();
+            self.out.write_all(&bytes)?;
+            self.out.flush()?;
+            // the Info frame at the start says the frame count and the music's length; without it a decoder trims the whole sound
+            let mut file = self.out.into_inner().map_err(|e| anyhow::anyhow!("{e}"))?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut head = Vec::new();
+            (&mut file).take(4096).read_to_end(&mut head)?;
+            self.encoder.info(&mut head);
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&head)?;
+            file.flush()?;
+            Ok(())
+        }
+    }
+
+    /// Converts one audio file next to itself, in `format`: `on_dest` hears the new file at once (while it is
+    /// written), `progress` goes 0 to 1, and `cancel` stops it (the half-written file is removed; `None`).
     pub fn convert_file(
-        _source: &Path,
-        _format: AudioFormat,
-        _options: &AudioOptions,
-        _on_dest: &dyn Fn(&Path),
-        _progress: &mut dyn FnMut(f32),
-        _cancel: &dyn Fn() -> bool,
+        source: &Path,
+        format: AudioFormat,
+        options: &AudioOptions,
+        on_dest: &dyn Fn(&Path),
+        progress: &mut dyn FnMut(f32),
+        cancel: &dyn Fn() -> bool,
     ) -> anyhow::Result<Option<PathBuf>> {
-        anyhow::bail!("audio conversion is not implemented on Linux yet")
+        let reader = AudioReader::open(source)?;
+        let (src_rate, src_ch, src_bits) = (reader.sample_rate, reader.channels, reader.bits_per_sample);
+        let dir = source.parent().ok_or_else(|| anyhow::anyhow!("{} has no folder", source.display()))?;
+        let (rate, channels) = match format {
+            AudioFormat::Wav | AudioFormat::Flac => plain_output(src_rate, src_ch, format, options),
+            _ => (options.sample_rate.unwrap_or(src_rate), options.channels.unwrap_or(src_ch.min(2))),
+        };
+        let (file, dest) = rf_convert::audio::create_new_in(dir, &rf_convert::target_name(source, format.ext()))?;
+        on_dest(&dest);
+        let sink: Box<dyn PcmSink> = match format {
+            AudioFormat::Wav => Box::new(WavSink::new(BufWriter::new(file), rate, channels, output_bits(options, src_bits))?),
+            AudioFormat::Flac => Box::new(FlacSink::new(BufWriter::new(file), rate, channels, output_bits(options, src_bits))?),
+            AudioFormat::Mp3 => {
+                // the Info frame is patched at the end, so this file is opened for reading too
+                drop(file);
+                let file = std::fs::OpenOptions::new().read(true).write(true).open(&dest)?;
+                Box::new(Mp3Sink {
+                    encoder: Mp3Encoder::new(rate, channels as usize, options.bitrate_kbps)?,
+                    out: BufWriter::new(file),
+                    channels: channels as usize,
+                })
+            }
+            AudioFormat::M4a => anyhow::bail!("M4A (AAC) conversion is not available on Linux; choose MP3, FLAC or WAV"),
+        };
+        let done = transcode(reader, rate, channels, sink, progress, cancel)?;
+        if !done {
+            let _ = std::fs::remove_file(&dest);
+            return Ok(None);
+        }
+        if options.keep_tags
+            && let Err(e) = rf_convert::audio::copy_tags(source, &dest, format)
+        {
+            log::warn!("tags of {}: {e}", source.display());
+        }
+        Ok(Some(dest))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn scratch(name: &str) -> PathBuf {
+            let d = std::env::temp_dir().join(format!("rf-linux-audio-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        /// A short 440 Hz stereo WAV, written by the WAV sink itself.
+        fn wav(path: &Path) {
+            let file = std::fs::File::create(path).unwrap();
+            let mut sink = WavSink::new(BufWriter::new(file), 48_000, 2, 16).unwrap();
+            let samples: Vec<f32> = (0..48_000)
+                .flat_map(|i| {
+                    let s = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
+                    [s, s]
+                })
+                .collect();
+            sink.write(&samples).unwrap();
+            Box::new(sink).finish().unwrap();
+        }
+
+        #[test]
+        fn a_wav_becomes_a_flac_and_an_mp3_next_to_it() {
+            let d = scratch("formats");
+            let src = d.join("tone.wav");
+            wav(&src);
+            for (format, ext) in [(AudioFormat::Flac, "flac"), (AudioFormat::Mp3, "mp3")] {
+                let dest = std::cell::RefCell::new(None);
+                let out = convert_file(&src, format, &AudioOptions::default(), &|p| *dest.borrow_mut() = Some(p.to_path_buf()), &mut |_| {}, &|| false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(out.extension().unwrap(), ext);
+                assert_eq!(dest.into_inner().as_deref(), Some(out.as_path()), "the destination is known while it is written");
+                assert!(std::fs::metadata(&out).unwrap().len() > 100);
+                // and it reads back as sound
+                let reader = AudioReader::open(&out).unwrap_or_else(|e| panic!("{ext}: {e}"));
+                assert_eq!((reader.channels, reader.sample_rate), (2, 48_000));
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_cancel_removes_the_half_written_file() {
+            let d = scratch("cancel");
+            let src = d.join("tone.wav");
+            wav(&src);
+            let count = || std::fs::read_dir(&d).unwrap().count();
+            let before = count();
+            let out = convert_file(&src, AudioFormat::Flac, &AudioOptions::default(), &|_| {}, &mut |_| {}, &|| true).unwrap();
+            assert!(out.is_none());
+            assert_eq!(count(), before, "the half-written file was removed");
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
@@ -1722,25 +2744,99 @@ pub mod convert_documents {
         pub result: anyhow::Result<Vec<PathBuf>>,
     }
 
+    /// Pictures, one to a page, in one PDF beside the first of them. `None` when it was cancelled or nothing could
+    /// be read; a picture that could not be read is named in `skipped`, the rest still goes in.
     pub fn pictures_to_pdf(
-        _sources: &[PathBuf],
-        _options: &PictureOptions,
-        _cancel: &AtomicBool,
-        _progress: &(dyn Fn(u32, u32, &str) + Sync),
+        sources: &[PathBuf],
+        options: &PictureOptions,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u32, u32, &str) + Sync),
     ) -> anyhow::Result<Option<PdfMade>> {
-        anyhow::bail!("document conversion is not implemented on Linux yet")
+        use std::sync::atomic::Ordering;
+        let mut pdf = rf_convert::pdf::PicturePdf::new();
+        let mut skipped = Vec::new();
+        for (i, source) in sources.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            match crate::thumbnails::open_oriented(source) {
+                Ok(img) => {
+                    let img = match options.max_side {
+                        Some(max) => crate::thumbnails::fit(img, max),
+                        None => img,
+                    };
+                    let (w, h) = img.dimensions();
+                    if let Err(e) = pdf.add(img.as_raw(), w, h, options.quality >= 100, options.quality.clamp(1, 100)) {
+                        skipped.push((source.clone(), e.to_string()));
+                    }
+                }
+                Err(e) => skipped.push((source.clone(), e.to_string())),
+            }
+            let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            progress(i as u32 + 1, sources.len() as u32, &name);
+        }
+        if pdf.is_empty() {
+            return Ok(None);
+        }
+        let pages = pdf.len();
+        let title = sources.first().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Pictures".into());
+        let bytes = pdf.finish(&title);
+        let dir = sources[0].parent().ok_or_else(|| anyhow::anyhow!("{} has no folder", sources[0].display()))?;
+        let path = rf_convert::write_new(dir, &format!("{title}.pdf"), &bytes)?;
+        Ok(Some(PdfMade { path, skipped, pages }))
     }
 
+    /// Each picture in a PDF of its own.
     pub fn pictures_to_pdfs(
         sources: &[PathBuf],
-        _options: &PictureOptions,
-        _cancel: &AtomicBool,
-        _progress: &(dyn Fn(u32, u32, &str) + Sync),
+        options: &PictureOptions,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u32, u32, &str) + Sync),
     ) -> Vec<Outcome> {
-        sources.iter().map(|s| Outcome {
-            source: s.clone(),
-            result: Err(anyhow::anyhow!("document conversion is not implemented on Linux yet")),
-        }).collect()
+        let total = sources.len() as u32;
+        let mut out = Vec::with_capacity(sources.len());
+        for (i, source) in sources.iter().enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let result = pictures_to_pdf(std::slice::from_ref(source), options, cancel, &|_, _, _| {})
+                .and_then(|made| made.map(|m| m.path).ok_or_else(|| anyhow::anyhow!("no picture could be read")));
+            let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            progress(i as u32 + 1, total, &name);
+            out.push(Outcome { source: source.clone(), result });
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn scratch(name: &str) -> PathBuf {
+            let d = std::env::temp_dir().join(format!("rf-linux-pdf-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        #[test]
+        fn pictures_become_pages_of_one_pdf() {
+            let d = scratch("pages");
+            for n in ["a.png", "b.png"] {
+                image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 40, 255])).save(d.join(n)).unwrap();
+            }
+            std::fs::write(d.join("broken.png"), b"not a picture").unwrap();
+            let sources = [d.join("a.png"), d.join("broken.png"), d.join("b.png")];
+            let made = pictures_to_pdf(&sources, &PictureOptions::default(), &AtomicBool::new(false), &|_, _, _| {}).unwrap().unwrap();
+            assert_eq!(made.pages, 2);
+            assert_eq!(made.skipped.len(), 1, "the broken one is named, not fatal");
+            let bytes = std::fs::read(&made.path).unwrap();
+            assert!(bytes.starts_with(b"%PDF"));
+            assert_eq!(made.path.extension().unwrap(), "pdf");
+            // cancelled before anything: no file
+            assert!(pictures_to_pdf(&sources, &PictureOptions::default(), &AtomicBool::new(true), &|_, _, _| {}).unwrap().is_none());
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     pub fn pdf_pages(
@@ -1762,6 +2858,121 @@ pub mod convert_video {
     pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }
+
+    /// What the work tells its caller.
+    pub trait Reporter {
+        /// How far the work is (0 to 1). `false` asks the work to stop.
+        fn progress(&mut self, done: f64) -> bool;
+        /// Something that did not stop the work but the user should know.
+        fn note(&mut self, _what: &str) {}
+    }
+
+    /// The stop of a conversion the caller asked for.
+    #[derive(Debug)]
+    pub struct Stopped;
+    impl std::fmt::Display for Stopped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("stopped")
+        }
+    }
+    impl std::error::Error for Stopped {}
+
+    /// Video encoding is Windows' Media Foundation here: on Linux the converter has no encoder yet.
+    pub fn run(_job: &rf_convert::VideoJob, _rep: &mut dyn Reporter) -> anyhow::Result<()> {
+        anyhow::bail!("video conversion is not available on Linux yet")
+    }
+}
+
+pub mod picker_uia {
+    //! The UI Automation provider of the app's own Open/Save dialog: a Windows accessibility API. On
+    //! Linux the dialog is drawn as ever and no provider is attached (AT-SPI is not wired).
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PickerPart {
+        Name,
+        Accept,
+        Cancel,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct PickerUiaConfig {
+        pub title: String,
+        pub edit_label: String,
+        pub ok_label: String,
+        pub cancel_label: String,
+        pub initial_name: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum PickerUiaCmd {
+        SetName(String),
+        Accept,
+        Cancel,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct PickerUiaHandle;
+
+    impl PickerUiaHandle {
+        pub fn set_bounds(&self, _part: PickerPart, _rect: (i32, i32, i32, i32)) {}
+        pub fn set_name(&self, _name: &str) {}
+    }
+
+    /// Attaches a provider to the dialog's window: none here.
+    pub fn attach(_hwnd: isize, _config: PickerUiaConfig, _on_cmd: impl Fn(PickerUiaCmd) + Send + 'static) -> Option<PickerUiaHandle> {
+        None
+    }
+}
+
+pub mod openwith {
+    //! "Open with" from the desktop's application entries: the list for a file type, and starting one on it.
+
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug, Clone)]
+    pub struct App {
+        pub name: String,
+        pub id: String,
+        pub icon_location: String,
+        pub icon_index: i32,
+        pub icon: Option<crate::ctxmenu::ShellIcon>,
+    }
+
+    /// The extension all the items share (".glb"), when they are files of one type.
+    pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
+        let mut ext: Option<String> = None;
+        for p in items {
+            let e = p.extension().map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))?;
+            match &ext {
+                Some(known) if *known != e => return None,
+                _ => ext = Some(e),
+            }
+        }
+        ext
+    }
+
+    fn apps_for(ext: &str) -> Vec<App> {
+        let mime = crate::thumbnails::mime_of(Path::new(&format!("x{ext}"))).unwrap_or("");
+        crate::apps::handlers_for(mime)
+            .into_iter()
+            .map(|a| App { name: a.name, id: a.id, icon_location: String::new(), icon_index: 0, icon: None })
+            .collect()
+    }
+
+    /// The applications the desktop offers for `ext` (".glb"), by name.
+    pub fn handlers(ext: &str) -> Vec<App> {
+        apps_for(ext)
+    }
+
+    /// Starts the application called `name` on each item.
+    pub fn invoke(ext: &str, name: &str, items: &[PathBuf]) -> anyhow::Result<()> {
+        let app = apps_for(ext).into_iter().find(|a| a.name == name).ok_or_else(|| anyhow::anyhow!("{name}: no such application"))?;
+        let app = crate::apps::App { name: app.name, id: app.id };
+        for item in items {
+            crate::apps::launch_with(&app, item)?;
+        }
+        Ok(())
+    }
 }
 
 pub mod thumb_disk {

@@ -270,7 +270,7 @@ pub fn failure_lines(failures: &[(Part, Why)]) -> Vec<String> {
     lines
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::dock_page::while_turkish;

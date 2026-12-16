@@ -619,6 +619,7 @@ fn watch_orphan(view: Entity<MenuView>, cx: &mut App) {
             cx.background_executor().timer(ORPHAN_LOOK).await;
             let go_on = cx.update(|cx| {
                 let Some(h) = host(cx).filter(|h| h.view == view && h.popup) else { return false };
+                #[cfg(windows)]
                 if crate::snip::active(cx) {
                     was_down = geo::any_button_down();
                     return true;

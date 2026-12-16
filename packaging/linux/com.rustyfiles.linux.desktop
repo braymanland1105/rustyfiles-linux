@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=RustyFiles
+GenericName=File Manager
+Comment=A file manager that never freezes
+Exec=rustyfiles %U
+Icon=rustyfiles
+Terminal=false
+Categories=System;FileTools;FileManager;Utility;Core;
+MimeType=inode/directory;
+StartupWMClass=com.rustyfiles.linux
+Keywords=files;folder;manager;explorer;

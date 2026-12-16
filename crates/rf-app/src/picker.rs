@@ -998,13 +998,22 @@ pub(crate) fn picked(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Windo
 /// Whether every part of `target` after its drive or share is a name Windows allows: none of `: * ? " < > |`, and not ending in a dot
 /// or a space (File Explorer's and Windows' own dialog's rule).
 fn valid_save_target(target: &Path) -> bool {
-    target.components().all(|c| match c {
-        std::path::Component::Normal(n) => {
-            let n = n.to_string_lossy();
-            !n.contains([':', '*', '?', '"', '<', '>', '|']) && !n.ends_with('.') && !n.ends_with(' ')
-        }
-        _ => true,
-    })
+    #[cfg(windows)]
+    {
+        return target.components().all(|c| match c {
+            std::path::Component::Normal(n) => {
+                let n = n.to_string_lossy();
+                !n.contains([':', '*', '?', '"', '<', '>', '|']) && !n.ends_with('.') && !n.ends_with(' ')
+            }
+            _ => true,
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        // a Unix name may hold everything but the separator (already split) and NUL
+        use std::os::unix::ffi::OsStrExt as _;
+        target.as_os_str().as_bytes().iter().all(|&b| b != 0)
+    }
 }
 
 pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -1391,11 +1400,23 @@ mod tests {
     #[test]
     fn a_save_name_with_a_character_windows_refuses_is_not_taken() {
         use std::path::Path;
-        assert!(!valid_save_target(Path::new(r"C:\Users\me\Downloads\Paper title: subtitle.pdf")));
-        assert!(!valid_save_target(Path::new(r"C:\Users\me\Downloads\a?.pdf")));
-        assert!(!valid_save_target(Path::new(r"C:\Users\me\Downloads\rapor.")));
-        assert!(valid_save_target(Path::new(r"C:\Users\me\Downloads\Paper title - subtitle.pdf")));
-        assert!(valid_save_target(Path::new(r"\\server\share\a b.pdf")));
+        #[cfg(windows)]
+        {
+            assert!(!valid_save_target(Path::new(r"C:\Users\me\Downloads\Paper title: subtitle.pdf")));
+            assert!(!valid_save_target(Path::new(r"C:\Users\me\Downloads\a?.pdf")));
+            assert!(!valid_save_target(Path::new(r"C:\Users\me\Downloads\rapor.")));
+            assert!(valid_save_target(Path::new(r"C:\Users\me\Downloads\Paper title - subtitle.pdf")));
+            assert!(valid_save_target(Path::new(r"\\server\share\a b.pdf")));
+        }
+        #[cfg(not(windows))]
+        {
+            // Unix names may hold what Windows refuses; only NUL cannot be in a path
+            assert!(valid_save_target(Path::new("/home/me/Downloads/Paper title: subtitle.pdf")));
+            assert!(valid_save_target(Path::new("/home/me/Downloads/a?.pdf")));
+            assert!(valid_save_target(Path::new("/home/me/Downloads/rapor.")));
+            assert!(valid_save_target(Path::new("/home/me/Downloads/Paper title - subtitle.pdf")));
+            assert!(valid_save_target(Path::new("/mnt/share/a b.pdf")));
+        }
     }
 
     /// Issue 424: the chosen file type decides the extension, as in Windows' own dialog.

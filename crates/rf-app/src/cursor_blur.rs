@@ -25,6 +25,7 @@ use rf_win::cursor_blur::Params;
 use crate::settings::Settings;
 
 pub use rf_win::cursor_blur::ARG;
+use crate::NoWindow;
 
 pub fn is_arg(first: Option<&str>) -> bool {
     first == Some(ARG)
@@ -189,15 +190,13 @@ fn supervise(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
 
 /// Starts the helper with the settings as its first line; a thread of its own waits for its end.
 fn start(id: u64, p: Params, tx: Sender<Cmd>) -> std::io::Result<Running> {
-    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(std::env::current_exe()?)
         .arg(ARG)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .no_window()
         .spawn()?;
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();

@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, ensure};
 use rf_convert::{AudioFormat, AudioOptions, DocFormat, Metadata, PictureFormat, PictureOptions, TableFormat, TableOptions, TextFormat, VideoOptions, VideoQuality, VideoTarget};
+use crate::NoWindow;
 
 pub const ARG: &str = "convert";
 pub const HEIF_WORKER_ARG: &str = "--heif-worker";
@@ -182,9 +183,7 @@ pub fn menu_picture(source: &Path, format: PictureFormat, options: &PictureOptio
         return rf_win::convert::picture(source, format, options);
     }
 
-    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let output = Command::new(std::env::current_exe()?)
         .arg(HEIF_WORKER_ARG)
@@ -192,7 +191,7 @@ pub fn menu_picture(source: &Path, format: PictureFormat, options: &PictureOptio
         .arg(format.ext())
         .arg(serde_json::to_string(options)?)
         .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
+        .no_window()
         .output()
         .context("starting the HEIF converter")?;
     let reply = String::from_utf8_lossy(&output.stdout);

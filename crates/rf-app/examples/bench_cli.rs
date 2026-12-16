@@ -3,6 +3,7 @@
 
 use std::sync::atomic::AtomicBool;
 
+#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     let quick = std::env::args().any(|a| a == "quick");
@@ -42,4 +43,10 @@ fn main() -> anyhow::Result<()> {
     eprintln!("{:#?}", r.engines);
     eprintln!("{:?}", r.machine);
     Ok(())
+}
+
+/// The speed test measures the Windows build; on Linux there is nothing to measure.
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("bench_cli is a Windows tool (it measures rustyfiles.exe)");
 }

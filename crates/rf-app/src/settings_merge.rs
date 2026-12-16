@@ -240,8 +240,32 @@ pub fn save_tracked(cell: &BaselineCell, path: &Path, mine: Table, default_base:
 /// A mutex shared by every process of the user's session that saves this file, so that two saves do not read-modify-write at the
 /// same moment. Waits at most three seconds; if it cannot be had the save goes on without it (the window for a lost change is the few
 /// milliseconds between a read and a rename, against a settings file that would never be saved at all).
+#[cfg(windows)]
 struct FileLock(windows::Win32::Foundation::HANDLE);
+/// On Unix the lock is the file itself (`flock` goes with the open file).
+#[cfg(not(windows))]
+struct FileLock(#[allow(dead_code)] std::fs::File);
 
+#[cfg(not(windows))]
+impl FileLock {
+    fn acquire(path: &Path) -> Option<FileLock> {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock")).ok()?;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(FileLock(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(_)) => return None,
+            }
+            if std::time::Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(windows)]
 impl FileLock {
     fn acquire(path: &Path) -> Option<FileLock> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -265,6 +289,7 @@ impl FileLock {
     }
 }
 
+#[cfg(windows)]
 impl Drop for FileLock {
     fn drop(&mut self) {
         use windows::Win32::Foundation::CloseHandle;

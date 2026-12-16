@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rf_convert::audio::{AudioFormat, AudioOptions};
+use crate::NoWindow;
 
 pub const ARG: &str = "--audio-helper";
 
@@ -123,9 +124,12 @@ pub fn run(args: &[String]) -> i32 {
 
 /// This process's CPU priority below normal: a long conversion gives way to what the user is doing.
 fn lower_priority() {
-    use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
-    unsafe {
-        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+        unsafe {
+            let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        }
     }
 }
 
@@ -155,9 +159,7 @@ fn parse_line(line: &str) -> Option<Line> {
 /// Converts one file in a helper. `progress(0..=1)` as it goes. `Ok(None)`: `cancel` was set, the helper was ended and its
 /// half-written file removed.
 pub fn convert_one(source: &Path, format: AudioFormat, options: &AudioOptions, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> anyhow::Result<Option<PathBuf>> {
-    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     // (a test names the built rustyfiles.exe: its own exe is the test harness)
     let exe = match HELPER_EXE.get() {
         Some(p) => p.clone(),
@@ -169,7 +171,7 @@ pub fn convert_one(source: &Path, format: AudioFormat, options: &AudioOptions, c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .no_window()
         .spawn()?;
     // (held until the end: closing it is how the helper learns that we are gone)
     let _stdin = child.stdin.take();

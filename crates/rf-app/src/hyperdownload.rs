@@ -84,6 +84,8 @@ pub fn register_host_with(settings: &crate::settings::Settings) {
     if std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap_or_default()).is_err() || test_copy {
         return;
     }
+    // (the browser's native-messaging manifest is registered in Windows' registry; Linux browsers are told another way)
+    #[cfg(windows)]
     for key in HOST_KEYS {
         if let Ok(k) = windows_registry::CURRENT_USER.create(format!("{key}\\{HOST_NAME}")) {
             let _ = k.set_string("", manifest_path.to_string_lossy().as_ref());
@@ -133,6 +135,7 @@ pub fn unregister_host() {
             }
         }
     }
+    #[cfg(windows)]
     for key in HOST_KEYS {
         // (opened for writing: `open` alone gives a read-only key, and removing under it failed quietly)
         if let Ok(k) = windows_registry::CURRENT_USER.options().read().write().open(key) {
@@ -180,12 +183,23 @@ fn in_folder(path: &Path, folder: Option<&str>) -> bool {
 
 /// A program's path from Windows' "App Paths" (the user's entry first, then the machine's), when the file is there.
 fn app_path(exe: &str) -> Option<PathBuf> {
-    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
-    [windows_registry::CURRENT_USER, windows_registry::LOCAL_MACHINE]
-        .iter()
-        .find_map(|root| root.open(&key).ok()?.get_string("").ok())
-        .map(|p| PathBuf::from(p.trim().trim_matches('"')))
-        .filter(|p| p.is_file())
+    #[cfg(windows)]
+    {
+        let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+        return [windows_registry::CURRENT_USER, windows_registry::LOCAL_MACHINE]
+            .iter()
+            .find_map(|root| root.open(&key).ok()?.get_string("").ok())
+            .map(|p| PathBuf::from(p.trim().trim_matches('"')))
+            .filter(|p| p.is_file());
+    }
+    #[cfg(not(windows))]
+    {
+        // the desktop's PATH is where a browser is found
+        let name = exe.trim_end_matches(".exe");
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .flat_map(|d| [d.join(exe), d.join(name)])
+            .find(|p| p.is_file())
+    }
 }
 
 /// Shows a download HyperDownload already has (handed over by the browser) as a card, into the Downloads folder.

@@ -19,19 +19,40 @@
 //!   desktop cover, the media-key window and the work-area keeper, and every way the process ends writes `shell host exits: <reason>`.
 //!   docs/design/shell-host.md, "While it runs".
 
+// The shell replacement (dock panels, desktop cover, keyboard layer, tray host, taskbar hiding, switcher, snips)
+// is Windows' own shell being replaced: on Linux those modules do not exist, and the desktop view,
+// the theme and the timing marks that the app itself uses do.
+#[cfg(windows)]
 pub mod autoplay;
+#[cfg(windows)]
 pub mod cover;
+#[cfg(windows)]
 pub mod desktop;
+// On Linux the desktop view is not built (it shows Windows shell items): the pure choices the
+// Settings page reads and the type-ahead the sidebar uses are kept.
+#[cfg(not(windows))]
+#[path = "desktop_linux.rs"]
+pub mod desktop;
+#[cfg(windows)]
 pub mod exits;
+#[cfg(windows)]
 pub mod keylayer;
+#[cfg(windows)]
 pub mod live;
+#[cfg(windows)]
 pub mod lost_guard;
+#[cfg(windows)]
 pub mod probe;
+#[cfg(windows)]
 pub mod startup;
+#[cfg(windows)]
 pub mod theme;
 pub mod timing;
+#[cfg(windows)]
 pub mod switcher;
+#[cfg(windows)]
 pub mod trayhost;
+#[cfg(windows)]
 pub mod taskbar_hide;
 
 use std::sync::OnceLock;
@@ -41,9 +62,18 @@ pub use rf_win::shellhost::ShellMode;
 /// The command-line argument that makes this process the shell host (the same process as `--dock`).
 pub const ARG: &str = "--shell";
 
-/// Whether the first command-line word makes the process the dock / shell host.
+/// Whether the first command-line word makes the process the dock / shell host: never on Linux, which
+/// has no shell host to replace anything with.
 pub fn is_host_arg(first: Option<&str>) -> bool {
-    matches!(first, Some(crate::dock::ARG) | Some(ARG))
+    #[cfg(windows)]
+    {
+        matches!(first, Some(crate::dock::ARG) | Some(ARG))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = first;
+        false
+    }
 }
 
 /// What the shell host found out about itself at its start.
@@ -55,6 +85,7 @@ pub struct HostInfo {
     pub requested: Option<ShellMode>,
 }
 
+#[cfg(windows)]
 static HOST: OnceLock<HostInfo> = OnceLock::new();
 
 /// `--mode beside|shell` in a command line (after the program name), if there is one that is understood.
@@ -72,6 +103,7 @@ pub fn requested_mode(args: &[String]) -> Option<ShellMode> {
 }
 
 /// Called once by the host at its start: looks at the shell window (read-only), logs what it found and remembers it.
+#[cfg(windows)]
 pub fn note_host_start(args: &[String]) -> HostInfo {
     let info = HostInfo { mode: rf_win::shellhost::mode::detect(), requested: requested_mode(args) };
     if info.requested.is_some_and(|r| r != info.mode) {
@@ -83,13 +115,24 @@ pub fn note_host_start(args: &[String]) -> HostInfo {
     HOST.get_or_init(|| info).clone()
 }
 
+#[cfg(not(windows))]
+pub fn note_host_start(_args: &[String]) -> HostInfo {
+    HostInfo { mode: ShellMode::Beside, requested: None }
+}
+
 /// The mode the host runs in NOW: what it found at its start, kept up to date while it runs (`None` before it has started, and in
 /// processes that are not the host).
+#[cfg(windows)]
 pub fn mode() -> Option<ShellMode> {
     live::current().or_else(|| HOST.get().map(|h| h.mode))
 }
 
-#[cfg(test)]
+#[cfg(not(windows))]
+pub fn mode() -> Option<ShellMode> {
+    None
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

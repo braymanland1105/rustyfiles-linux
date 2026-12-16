@@ -191,13 +191,28 @@ fn match_tag(tag: &str) -> Lang {
 
 /// The Windows UI language's best translation (English when there is none).
 fn system_lang() -> Lang {
-    use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
-    let mut buf = [0u16; 85];
-    let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, Some(&mut buf), 0) };
-    if n <= 1 {
-        return Lang::En;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+        let mut buf = [0u16; 85];
+        let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, Some(&mut buf), 0) };
+        if n <= 1 {
+            return Lang::En;
+        }
+        return match_tag(&String::from_utf16_lossy(&buf[..n as usize - 1]));
     }
-    match_tag(&String::from_utf16_lossy(&buf[..n as usize - 1]))
+    #[cfg(not(windows))]
+    {
+        // the locale the session names, as `tr_TR.UTF-8` or `tr_TR`
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.is_empty() {
+                    return match_tag(v.split('.').next().unwrap_or(&v));
+                }
+            }
+        }
+        Lang::En
+    }
 }
 
 // 0 = Tr, 1 = En, 2 + i = LOCALES[i] (resolved; never System).

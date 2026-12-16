@@ -3206,6 +3206,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-linux-shim"
+version = "1.3.0-beta.1"
+
+[[package]]
 name = "gpui-pre"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7368,6 +7372,7 @@ dependencies = [
  "flate2",
  "futures",
  "gpui-kit",
+ "gpui-linux-shim",
  "gpui-pre-windows",
  "image",
  "log",
@@ -7382,6 +7387,7 @@ dependencies = [
  "rf-core",
  "rf-dialog",
  "rf-elevate",
+ "rf-linux",
  "rf-nearby",
  "rf-player",
  "rf-win",

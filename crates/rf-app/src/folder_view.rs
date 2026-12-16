@@ -2763,7 +2763,7 @@ impl FolderView {
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_row_right_down(vi, None, window, cx)),
                     )
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
-                    .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p, Some(cx.entity().downgrade())))
+                    .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p, Some(cx.entity().downgrade()), self.drag_paths_for(ei)))
                     .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                         this.item_hover(vi, *on, window, cx);
                         if hover_select {
@@ -6534,7 +6534,7 @@ impl FolderView {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, Some(ev.position), window, cx)),
             )
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers.shift, ev.position, cx)))
-            .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
+            .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade()), self.drag_paths_for(ei)))
             // Settings → "Select files and folders on hover"; in a sliced row the tile's fill follows the whole tile.
             .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                 let sliced = part.is_some();
@@ -7468,6 +7468,17 @@ impl FolderView {
         let mut v: Vec<u32> = self.selected.iter().copied().collect();
         v.sort_unstable();
         v.into_iter().filter_map(|i| self.path_of(i)).collect()
+    }
+
+    /// What a drag started on entry `ei` carries: the whole selection when that entry is in it, else the entry alone.
+    fn drag_paths_for(&self, ei: u32) -> Vec<PathBuf> {
+        if self.selected.contains(&ei) {
+            let selected = self.selection_paths();
+            if !selected.is_empty() {
+                return selected;
+            }
+        }
+        self.path_of(ei).into_iter().collect()
     }
 
     /// The selection, each with whether it is a folder (no disk access).
@@ -9593,7 +9604,7 @@ impl FolderView {
                         }
                     }),
                 )
-                .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
+                .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade()), self.drag_paths_for(ei)))
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                     if !names_only || this.hits_name(ei, ev.position) {
                         this.middle_open(vi, ev.modifiers.shift, ev.position, cx);
@@ -11963,7 +11974,7 @@ fn static_column(
                                     view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, cx));
                                 }
                             });
-                        file_drop_target(row, drop_path, is_dir, &pal, None).into_any_element()
+                        file_drop_target(row, drop_path.clone(), is_dir, &pal, None, vec![drop_path]).into_any_element()
                     })
                     .collect::<Vec<_>>()
             })
@@ -13545,7 +13556,57 @@ mod same_type_tests {
 ///
 /// `spring`: the view that opens the folder when files rest on it (`spring_load`, Settings); `None` where a folder row is not a place
 /// to go to (the Miller columns, where a folder is a selection of its column).
-fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palette, spring: Option<WeakEntity<FolderView>>) -> Stateful<Div> {
+/// What follows the pointer while files are dragged: the first name and how many more.
+struct FileDragGhost {
+    label: SharedString,
+    bg: Hsla,
+    fg: Hsla,
+    border: Hsla,
+}
+
+impl Render for FileDragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(self.border)
+            .bg(self.bg)
+            .text_color(self.fg)
+            .text_sm()
+            .child(self.label.clone())
+    }
+}
+
+fn drag_label(paths: &[PathBuf]) -> String {
+    let first = paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match paths.len() {
+        0 | 1 => first,
+        n => format!("{first}  +{}", n - 1),
+    }
+}
+
+fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palette, spring: Option<WeakEntity<FolderView>>, drag_paths: Vec<PathBuf>) -> Stateful<Div> {
+    // On Linux GPUI starts the native drag itself (a Wayland / X11 data source): the row carries the
+    // selection, and leaving the window hands the files to the platform. Windows keeps its OLE loop.
+    #[cfg(not(windows))]
+    let row = if drag_paths.is_empty() {
+        row
+    } else {
+        let mut payload = ExternalPaths::default();
+        payload.0.extend(drag_paths.iter().cloned());
+        row.on_drag(payload, |d: &ExternalPaths, _, window, cx| {
+            let p = Palette::for_window(window);
+            let label = drag_label(d.paths());
+            cx.new(|_| FileDragGhost { label: label.into(), bg: p.card_bg, fg: p.text, border: p.accent })
+        })
+            .external_drag_payload(|d: &ExternalPaths, _, _| {
+                // only real files go to other programs (an archive member is a path inside a file until it is extracted)
+                let entries: Vec<_> = d.paths().iter().filter(|p| p.exists()).map(|p| (p.clone(), p.is_dir())).collect();
+                (!entries.is_empty()).then(|| ExternalDragPayload::Files(FileDragPaths::new(entries)))
+            })
+    };
     let program = !is_dir && crate::program_launch::accepts_program(&target);
     if !is_dir && !program && !crate::program_launch::takes_drops(&target) {
         return row;

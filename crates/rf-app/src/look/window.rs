@@ -556,7 +556,11 @@ impl LookWindow {
 
     fn drag_out(&self) {
         let items = vec![self.path.clone()];
+        #[cfg(windows)]
         let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        #[cfg(not(windows))]
+        let ui_thread = 0u32;
+        #[cfg(windows)]
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         }

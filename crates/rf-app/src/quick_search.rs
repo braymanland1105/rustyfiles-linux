@@ -1558,7 +1558,11 @@ impl QuickSearch {
         let wid = window.window_handle().window_id();
         let me_hwnd = crate::look::window::hwnd_of(window);
         let query = self.input.read(cx).value().to_string();
+        #[cfg(windows)]
         let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        #[cfg(not(windows))]
+        let ui_thread = 0u32;
+        #[cfg(windows)]
         unsafe {
             // Release GPUI's mouse capture so the Windows shell OLE drag loop can take over.
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -1638,6 +1642,14 @@ fn should_close_after_drag(effect: u32, me: isize, front: isize) -> bool {
 
 /// The class and the program of a window, for the log: "Chrome_WidgetWin_1 of chrome.exe".
 fn window_owner(hwnd: isize) -> String {
+    #[cfg(not(windows))]
+    {
+        // no Win32 windows here: the log only wants a name
+        let _ = hwnd;
+        return "no window".into();
+    }
+    #[cfg(windows)]
+    {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
     if hwnd == 0 {
@@ -1651,6 +1663,7 @@ fn window_owner(hwnd: isize) -> String {
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let exe = rf_win::switcher::source::exe_of(pid).and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())).unwrap_or_else(|| format!("pid {pid}"));
     format!("{class} of {exe}")
+    }
 }
 
 fn close_later<T>(cx: &mut Context<T>) {

@@ -8,25 +8,58 @@ use gpui_kit::{App, Window};
 use crate::i18n::tx;
 
 pub(crate) fn split_arguments(text: &str) -> anyhow::Result<Vec<OsString>> {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::UI::Shell::CommandLineToArgvW;
-    use windows::core::PCWSTR;
-
-    // Windows parses argv[0] differently, so supply a dummy executable name.
     anyhow::ensure!(!text.contains('\0'), "Invalid command arguments");
-    let line = format!("program {text}");
-    let wide: Vec<u16> = OsStr::new(&line).encode_wide().chain([0]).collect();
-    let mut count = 0;
-    unsafe {
-        let argv = CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count);
-        if argv.is_null() {
-            return Err(std::io::Error::last_os_error().into());
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+        use windows::core::PCWSTR;
+
+        // Windows parses argv[0] differently, so supply a dummy executable name.
+        let line = format!("program {text}");
+        let wide: Vec<u16> = OsStr::new(&line).encode_wide().chain([0]).collect();
+        let mut count = 0;
+        unsafe {
+            let argv = CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count);
+            if argv.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let args = std::slice::from_raw_parts(argv, count as usize).iter().skip(1)
+                .map(|p| OsString::from_wide(p.as_wide())).collect();
+            let _ = LocalFree(Some(HLOCAL(argv.cast())));
+            Ok(args)
         }
-        let args = std::slice::from_raw_parts(argv, count as usize).iter().skip(1)
-            .map(|p| OsString::from_wide(p.as_wide())).collect();
-        let _ = LocalFree(Some(HLOCAL(argv.cast())));
-        Ok(args)
+    }
+    #[cfg(not(windows))]
+    {
+        // the shell's words: whitespace separates, '...' and "..." keep theirs together
+        let mut out: Vec<OsString> = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        let mut any = false;
+        for ch in text.chars() {
+            match (quote, ch) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), c) => cur.push(c),
+                (None, '"' | '\'') => {
+                    quote = Some(ch);
+                    any = true;
+                }
+                (None, c) if c.is_whitespace() => {
+                    if any || !cur.is_empty() {
+                        out.push(OsString::from(std::mem::take(&mut cur)));
+                        any = false;
+                    }
+                }
+                (None, c) => cur.push(c),
+            }
+        }
+        anyhow::ensure!(quote.is_none(), "an argument is not closed: a quote has no pair");
+        if any || !cur.is_empty() {
+            out.push(OsString::from(cur));
+        }
+        Ok(out)
     }
 }
 
@@ -78,6 +111,7 @@ pub(crate) fn takes_drops(path: &Path) -> bool {
 /// Starts an executable or a batch script, or returns the directory a shortcut points to.
 /// Run off the UI thread. Paths are passed as individual arguments.
 pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt as _;
     let uses_paths = arguments.iter().any(|a| matches!(a, Arg::Path(_)));
     let (exe, existing, working_dir) = if program.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
@@ -117,7 +151,10 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<Arg>, folder: Option<PathB
     for a in arguments {
         match a {
             Arg::Path(p) if to_cmd => {
+                #[cfg(windows)]
                 command.raw_arg(quoted_for_cmd(&p));
+                #[cfg(not(windows))]
+                command.arg(quoted_for_cmd(&p));
             }
             Arg::Text(t) | Arg::Path(t) => {
                 command.arg(t);
