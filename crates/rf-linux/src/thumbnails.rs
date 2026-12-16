@@ -173,7 +173,7 @@ fn write_cached(root: &Path, path: &Path, size: u32, img: &image::RgbaImage) {
 
 /// A folder only this user can enter, for the thumbnailers' output: a name in the shared temp folder could be taken over first
 /// (a link put there by another user) and a thumbnailer would then write through it.
-fn private_dir() -> Option<PathBuf> {
+pub(crate) fn private_dir() -> Option<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let dir = base.join(format!("rf-thumbs-{}", unsafe { libc::getuid() }));
@@ -350,8 +350,12 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
         return Some(to_bgra(&fit(img, size)));
     }
     let (_, px) = bucket(size);
+    let raw = ext_of(path).is_some_and(|e| crate::look::decode::is_raw(&e));
     let made = if decodable(path) {
         open_oriented(path).ok().map(|i| fit(i, px))
+    } else if raw {
+        // a camera RAW file: the preview the camera put inside it
+        crate::look::decode::raw_preview(path, px)
     } else if has_system_thumbnailer(path) {
         run_thumbnailer(path, px).map(|i| fit(i, px)).filter(|i| i.width() > 0)
     } else {
@@ -364,7 +368,7 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
 /// Whether a file with this extension can get a thumbnail.
 pub fn has_provider(ext: &str) -> bool {
     let p = Path::new("x").with_extension(ext);
-    decodable(&p) || has_system_thumbnailer(&p)
+    decodable(&p) || crate::look::decode::is_raw(ext) || has_system_thumbnailer(&p)
 }
 
 #[cfg(test)]
@@ -412,5 +416,28 @@ mod tests {
     #[test]
     fn exec_lines_split_like_a_shell() {
         assert_eq!(split_args(r#"thumb -s %s "%i" '%o'"#), vec!["thumb", "-s", "%s", "%i", "%o"]);
+    }
+
+    #[test]
+    fn a_raw_files_embedded_preview_is_its_thumbnail() {
+        let d = scratch("raw");
+        let cache = d.join("cache");
+        let p = d.join("shot.cr2");
+        // a small JPEG between bytes that are not one, as a camera file has its preview
+        let jpeg = {
+            // (JPEG has no alpha: RGB)
+            let img = image::RgbImage::from_pixel(64, 32, image::Rgb([10, 200, 30]));
+            let mut bytes = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
+            bytes
+        };
+        let mut raw = vec![0u8; 100];
+        raw.extend_from_slice(&jpeg);
+        raw.extend_from_slice(&[0u8; 100]);
+        std::fs::write(&p, raw).unwrap();
+        let t = thumbnail_in(&cache, &p, 32).unwrap();
+        assert_eq!((t.width, t.height), (32, 16));
+        assert!(has_provider("cr2"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -10172,15 +10172,15 @@ impl FolderView {
                         };
                         this.drag_near_edge(speed, window, cx);
                     }))
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                         this.drag_edge = None;
                         this.ring.end();
                         if let Some(dir) = this.current_dir() {
-                            crate::workspace::drop_files(paths, dir, cx);
+                            crate::workspace::drop_files(paths, dir, crate::workspace::DropKeys::of(window), cx);
                         } else if let Some(dest) = this.shell_dest() {
                             // a phone's folder: Windows' engine copies onto the device, then the folder is read again (issue 221)
                             let view = cx.entity().downgrade();
-                            crate::workspace::drop_files_then(paths, dest, cx, move |cx| {
+                            crate::workspace::drop_files_then(paths, dest, crate::workspace::DropKeys::of(window), cx, move |cx| {
                                 let _ = view.update(cx, |v, cx| v.refresh(cx));
                             });
                         }
@@ -12010,9 +12010,9 @@ fn static_column(
             if valid_item_drop(paths.paths(), &over_dir, true) { s.bg(drop_color).border_1().border_color(drop_border) } else { s }
         })
         .on_drag_move::<ExternalPaths>(drop_effect_over(hint_dir))
-        .on_drop(move |paths: &ExternalPaths, _, cx| {
+        .on_drop(move |paths: &ExternalPaths, window, cx| {
             if valid_item_drop(paths.paths(), &drop_dir, true) {
-                crate::workspace::drop_files(paths, drop_dir.clone(), cx);
+                crate::workspace::drop_files(paths, drop_dir.clone(), crate::workspace::DropKeys::of(window), cx);
             }
         })
         // the same thin scrollbar as the other layouts (issue 560: "add scroll bar on the column view list")
@@ -13653,7 +13653,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
             return;
         }
         if is_dir {
-            crate::workspace::drop_files(paths, target.clone(), cx);
+            crate::workspace::drop_files(paths, target.clone(), crate::workspace::DropKeys::of(window), cx);
         } else if program {
             crate::ops::drop_on_program(target.clone(), paths.paths().to_vec(), window, cx);
         } else {

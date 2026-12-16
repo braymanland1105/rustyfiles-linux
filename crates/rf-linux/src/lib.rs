@@ -9,6 +9,9 @@
 mod ops;
 pub mod collate;
 mod devices;
+pub mod ftp;
+pub mod sftp;
+pub mod convert_video;
 mod inotify;
 pub mod lockers;
 pub mod platform;

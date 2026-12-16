@@ -4708,7 +4708,7 @@ impl Workspace {
                     .when_some(tab_dir, |d, dir| {
                         d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                             .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
-                            .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
+                            .on_drop(move |paths: &ExternalPaths, window, cx| drop_files(paths, dir.clone(), DropKeys::of(window), cx))
                     });
             let item: AnyElement = match anim {
                 // grows from a compact width to its full size, contents fading in
@@ -5238,7 +5238,7 @@ impl Workspace {
             .when_some(tab_dir, |d, dir| {
                 d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                     .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
-                    .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
+                    .on_drop(move |paths: &ExternalPaths, window, cx| drop_files(paths, dir.clone(), DropKeys::of(window), cx))
             })
             .into_any_element()
     }
@@ -7067,7 +7067,7 @@ impl Workspace {
                                     crate::spring_load::hover(&spring_dir, ev, ev.bounds.contains(&ev.event.position), window, cx, &open);
                                 })
                             })
-                            .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
+                            .on_drop(move |paths: &ExternalPaths, window, cx| drop_files(paths, dir.clone(), DropKeys::of(window), cx))
                     })
                     // a folder of the path is a place like the sidebar's: the middle button opens it in a tab of its own and the
                     // right one shows the same menu (issue 331)
@@ -7591,9 +7591,9 @@ impl Workspace {
                     .when(pin_row, |d| {
                         d.on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| this.pin_insert_over(&row, ev, cx)))
                     })
-                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| match this.pin_insert.take() {
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| match this.pin_insert.take() {
                         Some((at, after)) if at == dir => this.pin_dropped_at(paths, &at, after, cx),
-                        _ => drop_files(paths, dir.clone(), cx),
+                        _ => drop_files(paths, dir.clone(), DropKeys::of(window), cx),
                     }))
             })
             .when_some(insert_here, |d, after| {
@@ -9295,12 +9295,27 @@ fn crumb_width(text_width: f32) -> f32 {
     text_width + 30.
 }
 
-pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
-    drop_files_then(paths, dest, cx, |_| {});
+/// The keys held when something is dropped: Ctrl copies, Shift moves, Alt (or Ctrl+Shift) makes shortcuts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DropKeys {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl DropKeys {
+    pub fn of(window: &Window) -> DropKeys {
+        let m = window.modifiers();
+        DropKeys { ctrl: m.control, shift: m.shift, alt: m.alt }
+    }
+}
+
+pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, keys: DropKeys, cx: &mut App) {
+    drop_files_then(paths, dest, keys, cx, |_| {});
 }
 
 /// [`drop_files`], then `after` once the transfer is over (a phone's folder is read again: nothing watches it).
-pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App, after: impl FnOnce(&mut App) + 'static) {
+pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, keys: DropKeys, cx: &mut App, after: impl FnOnce(&mut App) + 'static) {
     let sources: Vec<PathBuf> = paths.paths().to_vec();
     if sources.is_empty() {
         return;
@@ -9323,6 +9338,9 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
         return;
     }
     // dragged with the right button: asked first, as File Explorer asks (discussion 528)
+    // (Windows reads the keys from the system at the drop; elsewhere they come from the window)
+    #[cfg(windows)]
+    let _ = keys;
     #[cfg(windows)]
     if gpui_windows::dnd_hint::right_button() {
         ask_drop(sources, dest, Box::new(after), cx);
@@ -9334,7 +9352,7 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
         (GetAsyncKeyState(VK_CONTROL.0 as i32) < 0, GetAsyncKeyState(VK_SHIFT.0 as i32) < 0, GetAsyncKeyState(VK_MENU.0 as i32) < 0)
     };
     #[cfg(not(windows))]
-    let (ctrl, shift, alt) = (false, false, false);
+    let (ctrl, shift, alt) = (keys.ctrl, keys.shift, keys.alt);
     drop_with_keys(sources, dest, ctrl, shift, alt, after, cx);
 }
 

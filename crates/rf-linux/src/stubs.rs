@@ -831,27 +831,6 @@ pub mod folder_custom {
     pub fn set_folder_icon(_dir: &Path, _icon: Option<(&str, i32)>) -> anyhow::Result<()> { Ok(()) }
 }
 
-pub mod ftp {
-    use std::path::Path;
-    pub fn is_ftp(p: &Path) -> bool {
-        let s = p.to_string_lossy().to_ascii_lowercase();
-        s.starts_with("ftp://") || s.starts_with("ftps://")
-    }
-    pub fn is_remote(p: &Path) -> bool {
-        is_ftp(p) || crate::sftp::is_sftp(p)
-    }
-    pub fn list(_url: &str) -> anyhow::Result<Vec<rf_core::Entry>> { anyhow::bail!("FTP not enabled yet") }
-    pub fn download(_url: &str, _dest: &Path) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
-    pub fn download_into(_url: &str, _is_dir: bool, _dest_dir: &Path) -> std::io::Result<std::path::PathBuf> {
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "FTP not enabled yet"))
-    }
-    pub fn upload(_src: &Path, _url: &str) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
-    pub fn upload_tree(_src: &Path, _url: &str) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
-    pub fn delete(_url: &str, _is_dir: bool) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
-    pub fn make_dir(_url: &str, _name: &str) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
-    pub fn rename(_url: &str, _new_name: &str) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
-    pub fn wininet_message(e: &anyhow::Error) -> String { e.to_string() }
-}
 
 pub mod glass {
     //! The see-through glass is drawn by the Windows compositor (rf-glass). On Linux the window is
@@ -2854,34 +2833,6 @@ pub mod convert_documents {
     }
 }
 
-pub mod convert_video {
-    pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
-    pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
-    pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }
-
-    /// What the work tells its caller.
-    pub trait Reporter {
-        /// How far the work is (0 to 1). `false` asks the work to stop.
-        fn progress(&mut self, done: f64) -> bool;
-        /// Something that did not stop the work but the user should know.
-        fn note(&mut self, _what: &str) {}
-    }
-
-    /// The stop of a conversion the caller asked for.
-    #[derive(Debug)]
-    pub struct Stopped;
-    impl std::fmt::Display for Stopped {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("stopped")
-        }
-    }
-    impl std::error::Error for Stopped {}
-
-    /// Video encoding is Windows' Media Foundation here: on Linux the converter has no encoder yet.
-    pub fn run(_job: &rf_convert::VideoJob, _rep: &mut dyn Reporter) -> anyhow::Result<()> {
-        anyhow::bail!("video conversion is not available on Linux yet")
-    }
-}
 
 pub mod picker_uia {
     //! The UI Automation provider of the app's own Open/Save dialog: a Windows accessibility API. On
@@ -3017,41 +2968,3 @@ pub mod wt_profiles {
     pub fn profiles(_px: u32) -> Vec<Profile> { Vec::new() }
 }
 
-pub mod sftp {
-    use std::path::Path;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct SftpUrl {
-        pub host: String,
-        pub port: u16,
-        pub user: Option<String>,
-        pub path: String,
-    }
-
-    pub fn is_sftp(p: &Path) -> bool {
-        p.to_str().is_some_and(|s| s.len() > 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"sftp://"))
-    }
-
-    impl SftpUrl {
-        pub fn parse(_s: &str) -> Option<SftpUrl> { None }
-        pub fn user_name(&self) -> String { self.user.clone().unwrap_or_default() }
-        pub fn target(&self) -> String { format!("{}@{}:{}", self.user_name(), self.host, self.port) }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum Question {
-        UnknownKey { target: String, algorithm: String, fingerprint: String },
-        Password { target: String, wrong: bool, keys: bool },
-    }
-
-    impl Question {
-        pub fn encode(&self) -> String { String::new() }
-        pub fn decode(_error: &str) -> Option<Question> { None }
-    }
-
-    pub fn set_password(_target: &str, _password: String) {}
-    pub fn trust(_target: &str, _fingerprint: &str) -> std::io::Result<()> { Ok(()) }
-    pub fn list(_url: &str) -> std::io::Result<Vec<rf_core::Entry>> {
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "SFTP is not implemented on Linux yet"))
-    }
-}
