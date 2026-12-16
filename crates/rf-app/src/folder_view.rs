@@ -13567,6 +13567,8 @@ struct FileDragGhost {
 impl Render for FileDragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+            // one size for every drag, however long the name: the text is cut with an ellipsis
+            .w(px(200.))
             .px_2()
             .py_1()
             .rounded_md()
@@ -13575,7 +13577,8 @@ impl Render for FileDragGhost {
             .bg(self.bg)
             .text_color(self.fg)
             .text_sm()
-            .child(self.label.clone())
+            .overflow_hidden()
+            .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(self.label.clone()))
     }
 }
 
