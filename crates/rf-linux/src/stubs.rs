@@ -1153,8 +1153,93 @@ pub mod network {
     pub fn sign_in(_place: &SignInPlace) -> bool { false }
 
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { Vec::new() }
-    pub fn map_drive_dialog(_owner: isize) {}
-    pub fn disconnect_drive_dialog(_owner: isize) {}
+    // The desktop's own mount service (GVFS, through `gio`) is what connects a server on Linux: it asks for
+    // the password in its own dialog and mounts the share under $XDG_RUNTIME_DIR/gvfs, where the drive list
+    // then shows it. The question and the answer use zenity or kdialog, as the other Linux dialogs do.
+
+    fn ask_text(title: &str, text: &str) -> Option<String> {
+        let out = if crate::on_path("zenity") {
+            std::process::Command::new("zenity").args(["--entry", &format!("--title={title}"), &format!("--text={text}")]).output().ok()?
+        } else if crate::on_path("kdialog") {
+            std::process::Command::new("kdialog").args(["--title", title, "--inputbox", text]).output().ok()?
+        } else {
+            log::warn!("network: no zenity or kdialog to ask the address with");
+            return None;
+        };
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    fn ask_choice(title: &str, text: &str, choices: &[String]) -> Option<String> {
+        let out = if crate::on_path("zenity") {
+            let mut c = std::process::Command::new("zenity");
+            c.args(["--list", &format!("--title={title}"), &format!("--text={text}"), "--column=Address"]);
+            c.args(choices);
+            c.output().ok()?
+        } else if crate::on_path("kdialog") {
+            let mut c = std::process::Command::new("kdialog");
+            c.args(["--title", title, "--menu", text]);
+            for one in choices {
+                c.arg(one).arg(one);
+            }
+            c.output().ok()?
+        } else {
+            return None;
+        };
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    fn tell(title: &str, text: &str) {
+        if crate::on_path("zenity") {
+            let _ = std::process::Command::new("zenity").args(["--info", &format!("--title={title}"), &format!("--text={text}")]).status();
+        } else if crate::on_path("kdialog") {
+            let _ = std::process::Command::new("kdialog").args(["--title", title, "--msgbox", text]).status();
+        } else {
+            log::info!("network: {title}: {text}");
+        }
+    }
+
+    /// Connects a server: the address (smb://server/share, sftp://user@host/folder, ftp://... or just
+    /// server/share for SMB) is mounted by the desktop's mount service.
+    pub fn map_drive_dialog(_owner: isize) {
+        let Some(address) = ask_text("Connect to a server", "Address (smb://server/share, sftp://user@host/folder, ftp://…):") else { return };
+        let address = address.trim();
+        let url = if address.contains("://") {
+            address.to_string()
+        } else {
+            // a Windows-style name of an SMB share
+            format!("smb://{}", address.trim_start_matches("//").trim_end_matches('/'))
+        };
+        let out = std::process::Command::new("gio").args(["mount", &url]).output();
+        match out {
+            Ok(o) if o.status.success() => tell("Connected", &format!("{url} is connected: it appears under Drives.")),
+            Ok(o) => tell("Could not connect", String::from_utf8_lossy(&o.stderr).trim()),
+            Err(e) => tell("Could not connect", &e.to_string()),
+        }
+    }
+
+    /// Disconnects one of the mounted network places.
+    pub fn disconnect_drive_dialog(_owner: isize) {
+        let text = std::process::Command::new("gio")
+            .args(["mount", "-l"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let mut uris: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.split_once("-> ").map(|(_, u)| u.trim().trim_end_matches('/').to_string()))
+            .filter(|u| !u.is_empty() && !u.starts_with("file://"))
+            .collect();
+        uris.sort();
+        uris.dedup();
+        if uris.is_empty() {
+            tell("Disconnect", "No network place is mounted.");
+            return;
+        }
+        let Some(chosen) = ask_choice("Disconnect a network drive", "Which one?", &uris) else { return };
+        if let Err(e) = std::process::Command::new("gio").args(["mount", "-u", &chosen]).status() {
+            tell("Could not disconnect", &e.to_string());
+        }
+    }
 }
 
 pub mod overlays {
