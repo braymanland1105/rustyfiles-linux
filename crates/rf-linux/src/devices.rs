@@ -53,7 +53,31 @@ impl Volume {
 const SYSTEM_MOUNTS: &[&str] = &["/boot", "/boot/efi", "/efi", "/home", "/var", "/usr", "/tmp", "/srv", "/opt", "/root", "/nix", "/gnu", "/recovery"];
 /// File systems that are not for files (or are only the container of one).
 const NOT_FILES: &[&str] = &["swap", "crypto_LUKS", "LVM2_member", "linux_raid_member", "zfs_member", "bcache", "ddf_raid_member", "isw_raid_member", "BitLocker"];
-const NETWORK_FS: &[&str] = &["nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone", "davfs", "fuse.davfs2", "9p", "virtiofs", "afpfs", "fuse.s3fs"];
+const NETWORK_FS: &[&str] = &[
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "davfs", "fuse.davfs2", "9p", "virtiofs", "afpfs", "fuse.sshfs", "fuse.rclone", "fuse.s3fs",
+    "fuse.curlftpfs", "fuse.smbnetfs", "fuse.portal",
+];
+
+/// Whether a mount is a network one: a network file system, a FUSE mount of the desktop's (GVFS's
+/// `smb://`, Dolphin's kio-fuse, which live under the runtime folder), or a source that names a server
+/// (`//server/share`, `host:/export`) rather than a device.
+fn looks_network(fstype: &str, source: &str, point: &Path) -> bool {
+    if NETWORK_FS.contains(&fstype) {
+        return true;
+    }
+    let fuse = fstype == "fuse" || fstype.starts_with("fuse.");
+    if fuse && (point.starts_with("/run/user") || point.starts_with("/var/run/user")) {
+        // the daemon roots themselves (an empty gvfs, the document portal) are no drives
+        let name = point.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if name != "gvfs" && name != "doc" {
+            return true;
+        }
+    }
+    if !source.starts_with("/dev/") && !source.starts_with('/') && (source.starts_with("//") || source.contains(':')) {
+        return true;
+    }
+    false
+}
 /// The EFI system partition and Microsoft's reserved one, by GPT type.
 const HIDDEN_PART_TYPES: &[&str] = &["c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "e3c9e316-0b5c-4db8-817d-f92df00215ae", "de94bba4-06d1-4d40-a16a-bfd50179d6ac", "21686148-6449-6e6f-744e-656564454649"];
 
@@ -216,13 +240,29 @@ pub fn scan() -> Vec<Volume> {
         });
     }
     for m in &mounts {
-        if NETWORK_FS.contains(&m.fstype.as_str()) {
+        if looks_network(&m.fstype, &m.source, &m.point) {
             out.push(Volume { mount: Some(m.point.clone()), fs: m.fstype.clone(), network: true, source: m.source.clone(), ..Default::default() });
         }
     }
     // the root first, then fixed, removable, network; stable within each
     out.sort_by_key(|v| (v.mount.as_deref() != Some(Path::new("/")), v.network, v.removable, v.dev.clone(), v.source.clone()));
     out
+}
+
+/// The mount points of the network drives, kept a few seconds: it is asked per file while copying,
+/// and a full scan reads sysfs and udev.
+pub fn network_mounts() -> Vec<PathBuf> {
+    static LAST: std::sync::OnceLock<parking_lot::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>> = std::sync::OnceLock::new();
+    let last = LAST.get_or_init(|| parking_lot::Mutex::new(None));
+    let mut last = last.lock();
+    if let Some((at, list)) = &*last
+        && at.elapsed() < std::time::Duration::from_secs(10)
+    {
+        return list.clone();
+    }
+    let list: Vec<PathBuf> = scan().into_iter().filter(|v| v.network).filter_map(|v| v.mount).collect();
+    *last = Some((std::time::Instant::now(), list.clone()));
+    list
 }
 
 pub fn free_and_total(p: &Path) -> Option<(u64, u64)> {
@@ -250,6 +290,9 @@ pub fn drives() -> Vec<(Drive, Volume)> {
         .map(|(i, v)| {
             let root = v.root();
             let (free, total) = match &v.mount {
+                // A network mount that does not answer (the server is off) holds `statvfs` for its
+                // whole timeout: the drive is shown without its numbers rather than freezing the window.
+                Some(_) if v.network => (0, v.size),
                 Some(m) => free_and_total(m).unwrap_or((0, v.size)),
                 None => (0, v.size),
             };
@@ -369,6 +412,21 @@ mod tests {
         assert_eq!(m[0].point, PathBuf::from("/mnt/my disk"));
         assert_eq!((m[0].majmin.as_str(), m[0].fstype.as_str(), m[0].source.as_str()), ("8:1", "ext4", "/dev/sda1"));
         assert_eq!((m[1].fstype.as_str(), m[1].source.as_str()), ("nfs4", "nas:/share"));
+    }
+
+    #[test]
+    fn a_network_mount_is_told_by_its_type_its_source_or_the_desktops_own_mounts() {
+        let p = Path::new("/mnt/x");
+        assert!(looks_network("nfs4", "nas:/export", p));
+        assert!(looks_network("cifs", "//nas/share", p));
+        assert!(looks_network("fuse.sshfs", "ada@nas:/home", p));
+        // the desktop's FUSE mounts (GVFS, kio-fuse) are network even under an unknown type
+        assert!(looks_network("fuse.unknown", "gvfsd", Path::new("/run/user/1000/gvfs/smb-share:server=nas")));
+        assert!(!looks_network("fuse.gvfsd-fuse", "gvfsd-fuse", Path::new("/run/user/1000/gvfs")), "the daemon root is no drive");
+        assert!(looks_network("whatever", "nas:/export", p), "a server-named source");
+        assert!(!looks_network("ext4", "/dev/nvme0n1p2", p));
+        assert!(!looks_network("fuse.unknown", "x", Path::new("/mnt/local")));
+        assert!(!looks_network("tmpfs", "tmpfs", Path::new("/tmp")));
     }
 
     #[test]

@@ -151,7 +151,11 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
         let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
     }
-    to.sync_all().ok();
+    // A network server flushes on close anyway, and an fsync there is a round trip per file:
+    // local writes are synced, network ones are not.
+    if !crate::drives::is_network_path(dst) {
+        to.sync_all().ok();
+    }
     drop(to);
     std::fs::rename(&tmp, dst)?;
     Ok(true)
@@ -437,6 +441,38 @@ pub fn delete_permanent(paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<
 /// Moves `paths` into `trash` (rf-core's freedesktop implementation), reporting each one like
 /// [`delete_permanent`] does and remembering where each went in `tracker.results` (the undo record).
 fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<bool> {
+    trash_choosing(&|_| Some(trash.clone()), paths, tracker)
+}
+
+/// Where a path is trashed: the trash of the file system it is on, decided purely.
+///
+/// The freedesktop spec keeps a delete on the volume it deleted from (`<topdir>/.Trash-<uid>`, which
+/// the desktop's own trash shows too): a file on a network share is not copied over the network into
+/// the home trash. With no mount known (or the same file system as home) it is the home trash.
+fn trash_root(dev: u64, home_dev: Option<u64>, home_root: &Path, mount: Option<&Path>, uid: u32) -> PathBuf {
+    match mount {
+        Some(m) if home_dev != Some(dev) => m.join(format!(".Trash-{uid}")),
+        _ => home_root.to_path_buf(),
+    }
+}
+
+/// The trash `path` goes to (see [`trash_root`]).
+fn trash_for(path: &Path) -> Option<rf_core::freedesktop_trash::Trash> {
+    use std::os::unix::fs::MetadataExt as _;
+    let home = rf_core::freedesktop_trash::Trash::from_env()?;
+    let dev = std::fs::symlink_metadata(path).ok()?.dev();
+    // the home trash's own file system: the first folder of it that is there
+    let home_dev = home.root().ancestors().find_map(|p| std::fs::metadata(p).ok()).map(|m| m.dev());
+    let mount = crate::devices::scan()
+        .into_iter()
+        .filter_map(|v| v.mount)
+        .filter(|m| path.starts_with(m))
+        .max_by_key(|m| m.as_os_str().len());
+    let uid = unsafe { libc::getuid() };
+    Some(rf_core::freedesktop_trash::Trash::new(trash_root(dev, home_dev, home.root(), mount.as_deref(), uid)))
+}
+
+fn trash_choosing(choose: &dyn Fn(&Path) -> Option<rf_core::freedesktop_trash::Trash>, paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<bool> {
     let mut totals = Totals::default();
     for p in paths {
         measure(p, &mut totals);
@@ -451,7 +487,15 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
         let mut one = Totals::default();
         measure(p, &mut one);
         // one path at a time: the operation can be cancelled between two of them
-        match trash.trash(std::slice::from_ref(p)).pop() {
+        let mut result = choose(p).map(|t| t.trash(std::slice::from_ref(p)));
+        // a read-only volume trash (a share mounted read-only for the trash, a disc): the home one takes it
+        if let Some(r) = &result
+            && matches!(r.first(), Some((_, Err(e))) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(libc::EROFS))
+        {
+            log::info!("trash: the volume of {} refuses its trash; the home trash takes it", p.display());
+            result = rf_core::freedesktop_trash::Trash::from_env().map(|t| t.trash(std::slice::from_ref(p)));
+        }
+        match result.and_then(|mut r| r.pop()) {
             Some((_, Ok(dest))) => {
                 tracker.results.lock().unwrap().push((p.clone(), dest));
                 run.done_items = run.done_items.saturating_add(one.items.saturating_sub(1));
@@ -462,7 +506,10 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
                 run.fail(p, &e);
                 run.step(p);
             }
-            None => {}
+            None => {
+                run.fail(p, &std::io::Error::other("no trash to move it to"));
+                run.step(p);
+            }
         }
     }
     if !run.errors.is_empty() {
@@ -475,10 +522,8 @@ pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: &Tracker) -> 
     if permanent {
         return delete_permanent(paths, tracker);
     }
-    let Some(trash) = rf_core::freedesktop_trash::Trash::from_env() else {
-        anyhow::bail!("no home folder: the trash cannot be found");
-    };
-    trash_into(&trash, paths, tracker)
+    anyhow::ensure!(rf_core::freedesktop_trash::Trash::from_env().is_some(), "no home folder: the trash cannot be found");
+    trash_choosing(&trash_for, paths, tracker)
 }
 
 #[cfg(test)]
@@ -570,6 +615,17 @@ mod tests {
         assert_eq!(std::fs::read(d.join("out/b")).unwrap(), b"new");
         assert!(!d.join("a").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_trash_of_a_path_is_the_home_one_unless_it_is_on_another_mount() {
+        let home = Path::new("/home/ada/.local/share/Trash");
+        // the same file system as home: the home trash
+        assert_eq!(trash_root(7, Some(7), home, Some(Path::new("/mnt/share")), 1000), home);
+        // another file system with a mount: that mount's own trash
+        assert_eq!(trash_root(9, Some(7), home, Some(Path::new("/mnt/share")), 1000), PathBuf::from("/mnt/share/.Trash-1000"));
+        // another file system, no mount known: the home trash
+        assert_eq!(trash_root(9, Some(7), home, None, 1000), home);
     }
 
     #[test]

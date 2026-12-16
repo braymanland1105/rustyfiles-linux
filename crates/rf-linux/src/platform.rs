@@ -1555,7 +1555,7 @@ pub mod drives {
         // the volume whose mount point is the longest prefix of the path
         crate::devices::scan().into_iter().filter(|v| v.mount.as_ref().is_some_and(|m| p.starts_with(m))).max_by_key(|v| v.mount.as_ref().map_or(0, |m| m.as_os_str().len()))
     }
-    pub fn is_network_path(p: &Path) -> bool { volume_of(p).is_some_and(|v| v.network) }
+    pub fn is_network_path(p: &Path) -> bool { crate::devices::network_mounts().iter().any(|m| p.starts_with(m)) }
     pub fn external_bus(letter: char) -> bool { list_drives().iter().any(|d| d.letter.eq_ignore_ascii_case(&letter) && d.external) }
     pub fn is_removable(path: &Path) -> bool { volume_of(path).is_some_and(|v| v.removable) }
     pub fn slow_to_read(path: &Path) -> bool { volume_of(path).is_some_and(|v| v.network || v.rotational) }
@@ -4871,11 +4871,30 @@ pub mod recycle {
     /// was, where the trash keeps it now). A file whose old place is taken again is left in the
     /// trash and reported in `taken`, never written over. `cancel` stops between two items.
     pub fn restore_moved(pairs: &[(PathBuf, PathBuf)], cancel: &dyn Fn() -> bool) -> Restored {
-        let trash = rf_core::freedesktop_trash::Trash::from_env();
-        restore_moved_into(trash.as_ref(), pairs, cancel)
+        restore_moved_choosing(trash_containing, pairs, cancel)
     }
 
     fn restore_moved_into(trash: Option<&rf_core::freedesktop_trash::Trash>, pairs: &[(PathBuf, PathBuf)], cancel: &dyn Fn() -> bool) -> Restored {
+        restore_moved_choosing(|_| trash.cloned(), pairs, cancel)
+    }
+
+    /// The trash a bin path belongs to: the home one, or the one of the mount it is on (`<mount>/.Trash-<uid>`).
+    fn trash_containing(path: &Path) -> Option<rf_core::freedesktop_trash::Trash> {
+        let home = rf_core::freedesktop_trash::Trash::from_env();
+        if home.as_ref().is_some_and(|h| path.starts_with(h.root())) {
+            return home;
+        }
+        let uid = unsafe { libc::getuid() };
+        let mount = crate::devices::scan()
+            .into_iter()
+            .filter_map(|v| v.mount)
+            .filter(|m| path.starts_with(m))
+            .max_by_key(|m| m.as_os_str().len())?;
+        let root = mount.join(format!(".Trash-{uid}"));
+        path.starts_with(&root).then(|| rf_core::freedesktop_trash::Trash::new(root))
+    }
+
+    fn restore_moved_choosing(choose: impl Fn(&Path) -> Option<rf_core::freedesktop_trash::Trash>, pairs: &[(PathBuf, PathBuf)], cancel: &dyn Fn() -> bool) -> Restored {
         let mut out = Restored::default();
         for (orig, bin) in pairs {
             if cancel() {
@@ -4889,7 +4908,7 @@ pub mod recycle {
                 out.taken.push((orig.clone(), bin.clone()));
                 continue;
             }
-            let r = match trash {
+            let r = match choose(bin) {
                 // the trash knows its record file and how to cross a file system
                 Some(t) => t
                     .restore(&[rf_core::freedesktop_trash::TrashItem {
@@ -4948,7 +4967,7 @@ pub mod recycle {
         crate::clipboard::set_files(0, &paths, crate::fileops::Transfer::Move)
     }
     pub fn in_bin(path: &Path) -> bool {
-        rf_core::freedesktop_trash::Trash::from_env().is_some_and(|t| path.starts_with(t.files_dir()))
+        trash_containing(path).is_some()
     }
     pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
         let t = trash()?;
@@ -4999,9 +5018,13 @@ pub mod recycle {
             let name = item.original_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| item.name.clone());
             let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
             let dest = crate::fileops::unique_name(dir, stem, ext);
+            // the record goes with the item, from wherever its trash keeps it
+            let info = trash_containing(bin).map(|t| t.info_dir().join(format!("{}.trashinfo", item.name)));
             match std::fs::rename(bin, &dest) {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(t.info_dir().join(format!("{}.trashinfo", item.name)));
+                    if let Some(info) = info {
+                        let _ = std::fs::remove_file(info);
+                    }
                 }
                 Err(e) => failed.push(format!("{}: {e}", bin.display())),
             }
@@ -6104,25 +6127,181 @@ pub mod volume {
 }
 
 pub mod watch {
-    use std::path::Path;
-    use std::time::Duration;
+    //! Folder watching: inotify where the kernel has events, and looking again every few seconds
+    //! where it has none - a network folder gets no event from the server, and some file systems
+    //! cannot be watched at all.
 
-    /// Keeps the watch alive (crate::inotify); drop to stop.
-    pub struct DirWatch(#[allow(dead_code)] crate::inotify::Watch);
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    /// Keeps the watch alive; drop to stop it.
+    pub struct DirWatch(Inner);
+    enum Inner {
+        Inotify(#[allow(dead_code)] crate::inotify::Watch),
+        Poll(Poll),
+    }
+
+    /// A folder looked at every few seconds.
+    struct Poll {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for Poll {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    /// What a folder holds, cheaply: its own change time, its entries and a hash of their names. An
+    /// added, removed or renamed entry changes it (a file's content alone does not, which the list
+    /// does not show either).
+    fn fingerprint(dir: &Path) -> Option<(u128, usize, u64)> {
+        let md = std::fs::metadata(dir).ok()?;
+        let modified = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                names.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        let mut hash = 1_469_598_103_934_665_603u64;
+        for n in &names {
+            for b in n.as_bytes() {
+                hash = (hash ^ u64::from(*b)).wrapping_mul(1_099_511_628_211);
+            }
+            hash = (hash ^ 0xff).wrapping_mul(1_099_511_628_211);
+        }
+        Some((modified, names.len(), hash))
+    }
+
+    fn poll(dir: &Path, every: Duration, on_change: impl Fn() + Send + 'static) -> Poll {
+        let dir = dir.to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        // the first look is taken now: a change made before the thread starts is still seen
+        let mut last = fingerprint(&dir);
+        let thread = std::thread::Builder::new()
+            .name("rf-watch-poll".into())
+            .spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    // in short steps, so a drop stops it at once
+                    let until = Instant::now() + every;
+                    while Instant::now() < until {
+                        if stop_thread.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let now = fingerprint(&dir);
+                    if now != last {
+                        last = now;
+                        on_change();
+                    }
+                }
+            })
+            .ok();
+        Poll { stop, thread }
+    }
+
+    fn is_network(dir: &Path) -> bool {
+        crate::drives::is_network_path(dir)
+    }
+
     #[derive(Debug, Clone, Default)]
     pub struct Changes {
         pub names: Vec<String>,
         pub rescan: bool,
     }
 
+    /// The shortest wait between two looks at a folder (the caller's debounce is for events, which
+    /// come one at a time; a poll reads the whole folder).
+    const POLL_EVERY: Duration = Duration::from_secs(2);
+
     pub fn watch_dir(dir: &Path, debounce: Duration, on_change: impl Fn() + Send + Sync + 'static) -> anyhow::Result<DirWatch> {
-        Ok(DirWatch(crate::inotify::watch(dir, debounce, move |_| on_change())?))
+        let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(on_change);
+        let every = debounce.max(POLL_EVERY);
+        if is_network(dir) {
+            let cb = cb.clone();
+            return Ok(DirWatch(Inner::Poll(poll(dir, every, move || cb()))));
+        }
+        let cb2 = cb.clone();
+        match crate::inotify::watch(dir, debounce, move |_| cb2()) {
+            Ok(w) => Ok(DirWatch(Inner::Inotify(w))),
+            Err(e) => {
+                log::warn!("watch {}: {e}; looking at it every few seconds instead", dir.display());
+                Ok(DirWatch(Inner::Poll(poll(dir, every, move || cb()))))
+            }
+        }
     }
+
     pub fn watch_dir_tree(dir: &Path, debounce: Duration, on_change: impl Fn() + Send + Sync + 'static) -> anyhow::Result<DirWatch> {
+        // a poll of the top folder is what a network tree gets: a walk of the whole tree every few seconds would be too much
         watch_dir(dir, debounce, on_change)
     }
+
     pub fn watch_dir_changes(dir: &Path, debounce: Duration, on_change: impl Fn(Changes) + Send + Sync + 'static) -> anyhow::Result<DirWatch> {
-        Ok(DirWatch(crate::inotify::watch(dir, debounce, move |b| on_change(Changes { names: b.names, rescan: b.rescan }))?))
+        let cb: Arc<dyn Fn(Changes) + Send + Sync> = Arc::new(on_change);
+        let every = debounce.max(POLL_EVERY);
+        if is_network(dir) {
+            let cb = cb.clone();
+            return Ok(DirWatch(Inner::Poll(poll(dir, every, move || cb(Changes { names: Vec::new(), rescan: true })))));
+        }
+        let cb2 = cb.clone();
+        match crate::inotify::watch(dir, debounce, move |b| cb2(Changes { names: b.names, rescan: b.rescan })) {
+            Ok(w) => Ok(DirWatch(Inner::Inotify(w))),
+            Err(e) => {
+                log::warn!("watch {}: {e}; looking at it every few seconds instead", dir.display());
+                Ok(DirWatch(Inner::Poll(poll(dir, every, move || cb(Changes { names: Vec::new(), rescan: true })))))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::mpsc::channel;
+
+        fn scratch(name: &str) -> PathBuf {
+            let d = std::env::temp_dir().join(format!("rf-linux-watch-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        #[test]
+        fn the_fingerprint_follows_added_and_removed_names() {
+            let d = scratch("print");
+            let (_, count, hash) = fingerprint(&d).unwrap();
+            std::fs::write(d.join("a.txt"), b"x").unwrap();
+            let after = fingerprint(&d).unwrap();
+            assert_eq!(after.1, count + 1);
+            assert_eq!(after, fingerprint(&d).unwrap(), "the same folder, the same print");
+            std::fs::remove_file(d.join("a.txt")).unwrap();
+            let (_, count2, hash2) = fingerprint(&d).unwrap();
+            assert_eq!((count2, hash2), (count, hash), "the names are back");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_poll_reports_a_change_and_stops_when_dropped() {
+            let d = scratch("poll");
+            let (tx, rx) = channel();
+            let w = poll(&d, Duration::from_millis(200), move || {
+                let _ = tx.send(());
+            });
+            std::fs::write(d.join("new.txt"), b"x").unwrap();
+            rx.recv_timeout(Duration::from_secs(3)).expect("the change was seen");
+            drop(w);
+            std::fs::write(d.join("later.txt"), b"x").unwrap();
+            assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "nothing is reported after the drop");
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
