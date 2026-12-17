@@ -378,6 +378,149 @@ pub fn list(url: &str) -> std::io::Result<Vec<Entry>> {
     list_at(&u, &path)
 }
 
+/// The item's metadata, for Properties and the multi-selection totals. GNU/BusyBox `stat` gives
+/// permissions, sizes and times; an older server without it falls back to `ls -ld`.
+pub fn stat(url: &str) -> std::io::Result<crate::fileinfo::Info> {
+    let u = SftpUrl::parse(url).ok_or_else(|| invalid("not an sftp address"))?;
+    let path = if u.path.is_empty() { ".".to_string() } else { u.path.clone() };
+    let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let command = format!("command stat -L -c '%A|%s|%Y|%W|%X|%b' -- {}", shq(&path));
+    let out = ssh(&u).arg(&command).output()?;
+    if out.status.success()
+        && let Some(info) = parse_stat_line(&String::from_utf8_lossy(&out.stdout), &name)
+    {
+        return Ok(info);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(255) || connection_refused(&stderr) {
+        return Err(failure(&u, out.status, &stderr));
+    }
+    let out = ssh(&u).arg(format!("command ls -ldL -- {}", shq(&path))).output()?;
+    if !out.status.success() {
+        return Err(failure(&u, out.status, &String::from_utf8_lossy(&out.stderr)));
+    }
+    parse_ls_ld(&String::from_utf8_lossy(&out.stdout), &name).ok_or_else(|| std::io::Error::other("unexpected stat answer from the server"))
+}
+
+fn parse_stat_line(text: &str, name: &str) -> Option<crate::fileinfo::Info> {
+    let line = text.lines().next()?.trim_end_matches('\r');
+    let f: Vec<&str> = line.split('|').collect();
+    if f.len() < 6 {
+        return None;
+    }
+    let mode = f[0];
+    let first = mode.chars().next()?;
+    if !matches!(first, '-' | 'd' | 'l' | 'c' | 'b' | 'p' | 's') || mode.len() < 10 {
+        return None;
+    }
+    let is_dir = first == 'd';
+    let size: u64 = f[1].parse().ok()?;
+    let mtime: i64 = f[2].parse().unwrap_or(0);
+    let btime: i64 = f[3].parse().unwrap_or(0);
+    let atime: i64 = f[4].parse().unwrap_or(0);
+    let blocks: Option<u64> = f[5].parse().ok();
+    let mut attrs = 0u32;
+    if is_dir {
+        attrs |= rf_core::entry::attrs::DIRECTORY;
+    }
+    if name.starts_with('.') {
+        attrs |= rf_core::entry::attrs::HIDDEN;
+    }
+    if mode.as_bytes().get(2) == Some(&b'-') {
+        attrs |= rf_core::entry::attrs::READONLY;
+    }
+    if first == 'l' {
+        attrs |= rf_core::entry::attrs::REPARSE_POINT;
+    }
+    Some(crate::fileinfo::Info {
+        is_dir,
+        size: if is_dir { 0 } else { size },
+        size_on_disk: if is_dir { None } else { blocks.map(|b| b.saturating_mul(512)) },
+        created_ms: if btime > 0 { btime.saturating_mul(1000) } else { 0 },
+        modified_ms: mtime.max(0).saturating_mul(1000),
+        accessed_ms: atime.max(0).saturating_mul(1000),
+        attrs,
+        opens_with: None,
+        type_name: None,
+    })
+}
+
+fn parse_ls_ld(text: &str, name: &str) -> Option<crate::fileinfo::Info> {
+    let line = text.lines().next()?.trim_end_matches('\r');
+    let mut f = line.split_whitespace();
+    let mode = f.next()?;
+    let first = mode.chars().next()?;
+    if !matches!(first, '-' | 'd' | 'l' | 'c' | 'b' | 'p' | 's') || mode.len() < 10 {
+        return None;
+    }
+    let _links = f.next()?;
+    let _owner = f.next()?;
+    let _group = f.next()?;
+    let size: u64 = f.next()?.parse().ok()?;
+    let is_dir = first == 'd';
+    let mut attrs = 0u32;
+    if is_dir {
+        attrs |= rf_core::entry::attrs::DIRECTORY;
+    }
+    if name.starts_with('.') {
+        attrs |= rf_core::entry::attrs::HIDDEN;
+    }
+    if mode.as_bytes().get(2) == Some(&b'-') {
+        attrs |= rf_core::entry::attrs::READONLY;
+    }
+    if first == 'l' {
+        attrs |= rf_core::entry::attrs::REPARSE_POINT;
+    }
+    Some(crate::fileinfo::Info {
+        is_dir,
+        size: if is_dir { 0 } else { size },
+        size_on_disk: None,
+        created_ms: 0,
+        modified_ms: 0,
+        accessed_ms: 0,
+        attrs,
+        opens_with: None,
+        type_name: None,
+    })
+}
+
+/// Totals for everything under an SFTP folder, without following links. Progress is reported after
+/// each folder listed; an unreadable sub-folder is skipped like a local walk does.
+pub fn folder_size(
+    url: &str,
+    cancel: &dyn Fn() -> bool,
+    on_progress: &mut dyn FnMut(&crate::foldersize::FolderSize),
+) -> std::io::Result<crate::foldersize::FolderSize> {
+    let u = SftpUrl::parse(url).ok_or_else(|| invalid("not an sftp address"))?;
+    let root = if u.path.is_empty() { ".".to_string() } else { u.path.clone() };
+    let mut todo = vec![root];
+    let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
+    let mut first = true;
+    while let Some(dir) = todo.pop() {
+        if cancel() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        match list_at(&u, &dir) {
+            Ok(entries) => {
+                for e in entries {
+                    if e.is_dir() {
+                        dirs = dirs.saturating_add(1);
+                        todo.push(join(&dir, &e.name));
+                    } else if !e.link {
+                        bytes = bytes.saturating_add(e.size);
+                        files = files.saturating_add(1);
+                    }
+                }
+            }
+            Err(e) if first => return Err(e),
+            Err(e) => log::debug!("sftp folder size: skipping {dir}: {e}"),
+        }
+        first = false;
+        on_progress(&crate::foldersize::FolderSize { bytes, files, dirs, allocated: None });
+    }
+    Ok(crate::foldersize::FolderSize { bytes, files, dirs, allocated: None })
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Transfers
 // ---------------------------------------------------------------------------------------------------------------------
@@ -615,6 +758,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stat_lines_become_properties_info() {
+        let i = parse_stat_line("drwxr-xr-x|4096|1700000000|1699999000|1700000500|8\n", "photos").unwrap();
+        assert!(i.is_dir && i.size == 0 && i.attrs & rf_core::entry::attrs::DIRECTORY != 0);
+        assert_eq!((i.modified_ms, i.created_ms, i.accessed_ms), (1_700_000_000_000, 1_699_999_000_000, 1_700_000_500_000));
+        let f = parse_stat_line("-r--r--r--|1234|1700000000|0|1700000500|4\n", ".secret").unwrap();
+        assert!(!f.is_dir && f.size == 1234 && f.size_on_disk == Some(2048));
+        assert!(f.attrs & rf_core::entry::attrs::READONLY != 0 && f.attrs & rf_core::entry::attrs::HIDDEN != 0);
+        let l = parse_ls_ld("-rw-r--r-- 1 u g 42 Jan 1 12:00 a.txt\n", "a.txt").unwrap();
+        assert!(!l.is_dir && l.size == 42 && l.modified_ms == 0);
+    }
+
     /// Needs a server: RF_SFTP_TEST=sftp://user@host/path, signed in with the agent or a key in ~/.ssh, its key in known_hosts.
     /// The folder must be writable; a uniquely named folder is made in it and removed again.
     #[test]
@@ -649,6 +804,14 @@ mod tests {
         let out = tmpdir.join("out");
         download_into(&format!("{url}/tree"), true, &out).expect("download tree");
         assert_eq!(std::fs::read(out.join("tree/inner/deep.bin")).unwrap(), [0u8, 1, 2, 255]);
+
+        let file_info = stat(&format!("{url}/renamed.txt")).expect("stat file");
+        assert!(!file_info.is_dir && file_info.size == 10 && file_info.modified_ms > 0);
+        assert!(stat(&url).expect("stat folder").is_dir);
+        let mut progress = 0;
+        let size = folder_size(&url, &|| false, &mut |_| progress += 1).expect("folder size");
+        assert_eq!((size.bytes, size.files, size.dirs), (20, 3, 2));
+        assert!(progress > 0);
 
         delete(&format!("{url}/renamed.txt"), false).expect("delete file");
         delete(&format!("{url}/tree"), true).expect("delete tree");

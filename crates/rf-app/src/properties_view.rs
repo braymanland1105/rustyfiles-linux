@@ -105,9 +105,9 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
     if paths.is_empty() {
         return;
     }
-    // An item on an SFTP server: the window reads and writes through Windows' own file calls, which take its `sftp://` address for a
-    // bad name (os error 123) and would offer attribute boxes and Apply for a file they cannot reach (issue 1379)
-    if paths.iter().any(|p| rf_win::sftp::is_sftp(p)) {
+    // Windows' SFTP stays browse-only: the window reads and writes through Windows' own file calls, which take its `sftp://`
+    // address for a bad name (os error 123) and would offer attribute boxes and Apply for a file they cannot reach (issue 1379).
+    if paths.iter().any(|p| rf_win::sftp::is_sftp(p)) && !crate::remote::sftp_writable() {
         crate::status_center::start(cx, t!("Özellikler").to_string(), |_| {
             Err(anyhow::anyhow!(t!("Properties are not shown for items on an SFTP server yet.")))
         });
@@ -1007,10 +1007,14 @@ impl PropsView {
             if let Some(n) = new_name {
                 let from = paths[0].clone();
                 let to = from.with_file_name(&n);
-                if to.exists() && !n.eq_ignore_ascii_case(&file_name(&from)) {
-                    return Err(t!("Bu adla bir öğe zaten var").to_string());
+                if rf_win::sftp::is_sftp(&from) {
+                    crate::remote::rename(&from.to_string_lossy(), &n).map_err(|e| e.to_string())?;
+                } else {
+                    if to.exists() && !n.eq_ignore_ascii_case(&file_name(&from)) {
+                        return Err(t!("Bu adla bir öğe zaten var").to_string());
+                    }
+                    std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
                 }
-                std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
                 renamed = Some((from, to.clone()));
                 paths[0] = to;
             }
@@ -1023,7 +1027,9 @@ impl PropsView {
                 match r {
                     Ok((paths, renamed, saved_web)) => {
                         if let Some(shortcut) = saved_web { v.web_shortcut = Some(Ok(shortcut)); }
-                        if let Some((from, to)) = renamed {
+                        if let Some((from, to)) = renamed
+                            && !rf_win::sftp::is_sftp(&from)
+                        {
                             crate::undo::push(crate::undo::UndoOp::Renamed { from, to });
                         }
                         items_changed(window.window_handle(), &paths);
@@ -1163,6 +1169,10 @@ impl PropsView {
         }
         let Some(path) = self.single() else { return pages };
         let Some(Ok(info)) = &self.info else { return pages };
+        if rf_win::sftp::is_sftp(path) {
+            // a remote item has no local ACL, media properties or hash file: General shows its stat and folder size
+            return pages;
+        }
         if self.link.is_some() {
             pages.push((Page::Shortcut, t!("Kısayol")));
         }
@@ -1280,8 +1290,10 @@ impl PropsView {
             }
         }
 
-        // (the attributes of an item inside an archive cannot be set: there is no file to set them on)
-        if !self.in_archive() {
+        // (the attributes of an item inside an archive cannot be set: there is no file to set them on;
+        // an SFTP item's attributes are not the local attribute boxes either)
+        let remote = self.paths.iter().any(|p| rf_win::sftp::is_sftp(p));
+        if !self.in_archive() && !remote {
             out.push(self.render_attrs(p, cx));
         }
 
@@ -1301,7 +1313,7 @@ impl PropsView {
         }
         out.push(
             link_button(p, "win-props", L::ExternalLink, t!("Windows özellikleri (önceki sürümler ve diğerleri)…"))
-                .when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
+                .when(self.in_archive() || remote, |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
                 .into_any_element(),
         );
         out
@@ -1996,6 +2008,12 @@ fn load_one(p: &Path) -> Loaded {
         return l;
     }
     let info = rf_win::fileinfo::info(p).map_err(|e| e.to_string());
+    if rf_win::sftp::is_sftp(p) {
+        // remote server: the stat gives what the window shows; local-only probes (zone mark,
+        // streams, shortcuts, versions, icons) have no file here to look at
+        l.info = Some(info);
+        return l;
+    }
     let is_dir = info.as_ref().is_ok_and(|i| i.is_dir);
     let is_file = info.as_ref().is_ok_and(|i| !i.is_dir);
     l.blocked = is_file && rf_win::fileinfo::zone_blocked(p);

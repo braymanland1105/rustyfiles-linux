@@ -2086,6 +2086,9 @@ pub mod fileinfo {
     /// [`info`] without the default app's and the type's names: totals show neither, and those two ask
     /// programs and read the MIME database.
     pub fn info_for_totals(path: &Path) -> std::io::Result<Info> {
+        if crate::sftp::is_sftp(path) {
+            return crate::sftp::stat(&path.to_string_lossy());
+        }
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::metadata(path)?;
         let is_dir = meta.is_dir();
@@ -2456,6 +2459,14 @@ pub mod foldersize {
     /// sub-folder is skipped silently. `stop` is asked before every entry, `progress` gets the
     /// running totals once a folder has been listed.
     fn walk(root: &Path, stop: &dyn Fn() -> bool, progress: &mut dyn FnMut(&FolderSize)) -> FolderSize {
+        if crate::sftp::is_sftp(root) {
+            let mut last = FolderSize::default();
+            let result = crate::sftp::folder_size(&root.to_string_lossy(), stop, &mut |s: &FolderSize| {
+                last = *s;
+                progress(s);
+            });
+            return result.unwrap_or(last);
+        }
         use std::os::unix::fs::MetadataExt as _;
         let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
         let (mut allocated, mut any_alloc) = (0u64, false);
@@ -2595,6 +2606,16 @@ pub mod foldersize {
     /// the running totals about every 100 ms, `cancel` is asked at the same pace; on cancel the
     /// error downcasts to [`Cancelled`].
     pub fn folder_size(dir: &Path, cancel: &dyn Fn() -> bool, on_progress: &mut dyn FnMut(&FolderSize)) -> anyhow::Result<FolderSize> {
+        if crate::sftp::is_sftp(dir) {
+            let size = match crate::sftp::folder_size(&dir.to_string_lossy(), cancel, on_progress) {
+                Ok(s) => s,
+                Err(_) if cancel() => return Err(Cancelled.into()),
+                Err(e) => return Err(anyhow::anyhow!("{e}")),
+            };
+            anyhow::ensure!(!cancel(), Cancelled);
+            on_progress(&size);
+            return Ok(size);
+        }
         anyhow::ensure!(dir.is_dir(), rf_core::tr::tr("Klasör bulunamadı: {path}").replace("{path}", &dir.display().to_string()));
         let mut since = Instant::now();
         let size = walk(dir, cancel, &mut |s| {
