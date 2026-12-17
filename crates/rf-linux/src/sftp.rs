@@ -228,6 +228,11 @@ fn ssh(u: &SftpUrl) -> Command {
             }
         }
         let non_ascii: Vec<String> = pw.chars().filter(|c| !c.is_ascii()).map(|c| format!("U+{:04X}", c as u32)).collect();
+        // a letter as a, a digit as 9, a space as _, any other character as #
+        let pattern: String = pw
+            .chars()
+            .map(|c| if c.is_alphabetic() { 'a' } else if c.is_numeric() { '9' } else if c == ' ' { '_' } else { '#' })
+            .collect();
         log::warn!(
             "sftp {}: asking with the saved password ({} characters: {letters} letters, {digits} digits, {other} other; non-ASCII: {}) through {}",
             u.target(),
@@ -235,6 +240,7 @@ fn ssh(u: &SftpUrl) -> Command {
             if non_ascii.is_empty() { "none".to_string() } else { non_ascii.join(" ") },
             script.display()
         );
+        log::warn!("sftp {}: password classes: {pattern} (a letter, 9 digit, # symbol, _ space)", u.target());
         c.env("SSH_ASKPASS", &script)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("RF_SFTP_PASSWORD", pw)
