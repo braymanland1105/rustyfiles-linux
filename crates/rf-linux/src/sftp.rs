@@ -204,6 +204,8 @@ fn askpass() -> Option<std::path::PathBuf> {
 
 fn ssh(u: &SftpUrl) -> Command {
     let mut c = Command::new("ssh");
+    // one level of debug: the authentication steps, never a password
+    c.arg("-v");
     c.args(["-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]);
     // Only what the address says: ssh's own config (~/.ssh/config) knows the rest - a host alias's
     // User and Port, a jump host, an identity file - and forcing them here would break it.
@@ -287,7 +289,21 @@ pub fn list(url: &str) -> std::io::Result<Vec<Entry>> {
     let out = ssh(&u).arg("ls").arg("-lA").arg("--").arg(shq(&path)).output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        log::warn!("sftp {}: ssh said {}", u.target(), stderr.trim());
+        // the authentication steps only: which methods were offered and tried (never the password)
+        let trace: Vec<&str> = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                l.contains("Authenticating to")
+                    || l.contains("Authentications that can continue")
+                    || l.contains("Next authentication method")
+                    || l.contains("Authenticated to")
+                    || l.contains("Offering ")
+                    || l.contains("Will attempt key")
+            })
+            .collect();
+        log::warn!("sftp {}: ssh trace: {}", u.target(), trace.join(" | "));
+        log::warn!("sftp {}: ssh said {}", u.target(), stderr.lines().last().unwrap_or("").trim());
         return Err(error_of(&stderr, &u));
     }
     Ok(crate::ftp::parse_list(&String::from_utf8_lossy(&out.stdout)))
