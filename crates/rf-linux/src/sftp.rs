@@ -206,7 +206,7 @@ fn ssh(u: &SftpUrl) -> Command {
     let mut c = Command::new("ssh");
     // one level of debug: the authentication steps, never a password
     c.arg("-v");
-    c.args(["-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]);
+    c.args(["-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"]);
     // Only what the address says: ssh's own config (~/.ssh/config) knows the rest - a host alias's
     // User and Port, a jump host, an identity file - and forcing them here would break it.
     if u.port != 22 {
@@ -215,37 +215,8 @@ fn ssh(u: &SftpUrl) -> Command {
     if let Some(pw) = password(&u.target())
         && let Some(script) = askpass()
     {
-        // the shape only, never the password: its length and kinds, and any character outside ASCII as a
-        // code point (a composed letter and its base + accent look the same but are different bytes)
-        let (mut letters, mut digits, mut other) = (0, 0, 0);
-        for c in pw.chars() {
-            if c.is_alphabetic() {
-                letters += 1;
-            } else if c.is_numeric() {
-                digits += 1;
-            } else {
-                other += 1;
-            }
-        }
-        let non_ascii: Vec<String> = pw.chars().filter(|c| !c.is_ascii()).map(|c| format!("U+{:04X}", c as u32)).collect();
-        // a letter as a, a digit as 9, a space as _, any other character as #
-        let pattern: String = pw
-            .chars()
-            .map(|c| if c.is_alphabetic() { 'a' } else if c.is_numeric() { '9' } else if c == ' ' { '_' } else { '#' })
-            .collect();
-        log::warn!(
-            "sftp {}: asking with the saved password ({} characters: {letters} letters, {digits} digits, {other} other; non-ASCII: {}) through {}",
-            u.target(),
-            pw.chars().count(),
-            if non_ascii.is_empty() { "none".to_string() } else { non_ascii.join(" ") },
-            script.display()
-        );
-        log::warn!("sftp {}: password classes: {pattern} (a letter, 9 digit, # symbol, _ space)", u.target());
-        // a hash to compare with: sha256("rustyfiles-sftp:" + the password), the same command run in a terminal says
-        // whether the string here is the one the user means, without either of them being written down
-        use sha2::Digest as _;
-        let hex: String = sha2::Sha256::digest(format!("rustyfiles-sftp:{pw}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        log::warn!("sftp {}: password check: sha256(\"rustyfiles-sftp:\" + password) = {hex}", u.target());
+        // (no BatchMode=yes before this: ssh keeps the FIRST value of an option, and a batch-mode
+        // connection never asks the helper for the password)
         c.env("SSH_ASKPASS", &script)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("RF_SFTP_PASSWORD", pw)
@@ -255,6 +226,9 @@ fn ssh(u: &SftpUrl) -> Command {
         if let Some(display) = std::env::var_os("DISPLAY") {
             c.env("DISPLAY", display);
         }
+    } else {
+        // nothing to ask: no terminal, no prompt, a failure at once
+        c.args(["-o", "BatchMode=yes"]);
     }
     match &u.user {
         Some(user) => c.arg(format!("{user}@{}", u.host)),
