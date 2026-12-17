@@ -219,6 +219,7 @@ fn ssh(u: &SftpUrl) -> Command {
         if let Some(display) = std::env::var_os("DISPLAY") {
             c.env("DISPLAY", display);
         }
+        log::warn!("sftp {}: asking with the saved password through {}", u.target(), script.display());
     }
     match &u.user {
         Some(user) => c.arg(format!("{user}@{}", u.host)),
@@ -264,7 +265,7 @@ pub fn list(url: &str) -> std::io::Result<Vec<Entry>> {
     let out = ssh(&u).arg("ls").arg("-lA").arg("--").arg(shq(&path)).output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        log::info!("sftp {}: ssh said {}", u.target(), stderr.trim());
+        log::warn!("sftp {}: ssh said {}", u.target(), stderr.trim());
         return Err(error_of(&stderr, &u));
     }
     Ok(crate::ftp::parse_list(&String::from_utf8_lossy(&out.stdout)))
