@@ -22,9 +22,27 @@ sudo pacman -S --needed base-devel vulkan-icd-loader mesa \
 ./packaging/linux/install.sh
 ```
 
-It puts `rustyfiles` in `~/.local/bin`, the icon in `~/.local/share/icons` and
-the menu entry in `~/.local/share/applications`. `PREFIX=/usr/local` (with
-`sudo`) installs system-wide instead.
+It puts `rustyfiles` and its Space-preview helper `directlook` in `~/.local/bin`,
+the icon in `~/.local/share/icons` and the menu entry in
+`~/.local/share/applications`. `PREFIX=/usr/local` (with `sudo`) installs
+system-wide instead.
+
+## Build a package locally (no GitHub Actions)
+
+```sh
+./packaging/linux/build-package.sh          # .deb in dist/
+./packaging/linux/build-package.sh appimage # needs appimagetool + squashfs-tools
+```
+
+The `.deb` route needs only `ar`, `tar` and `gzip` (all present on CachyOS), so
+it also works without `dpkg-deb`. On Debian/Ubuntu install it with:
+
+```sh
+sudo apt install ./dist/rustyfiles_*.deb
+```
+
+The AppImage route checks for `appimagetool` and `mksquashfs`; if they are not
+installed the script says so instead of fetching anything from the internet.
 
 ## Runtime helpers (all optional, each enables a feature)
 

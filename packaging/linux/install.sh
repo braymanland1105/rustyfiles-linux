@@ -13,11 +13,13 @@ if ! command -v "$cargo_bin" >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ];
     cargo_bin="$HOME/.cargo/bin/cargo"
 fi
 
-echo "building the release binary…"
-(cd "$repo" && "$cargo_bin" build --release -p rf-app --bin rustyfiles)
+echo "building the release binaries…"
+(cd "$repo" && "$cargo_bin" build --release -p rf-app --bin rustyfiles --bin directlook)
 
 echo "installing into $prefix…"
 install -Dm755 "$repo/target/release/rustyfiles" "$prefix/bin/rustyfiles"
+# DirectLook is the sibling process Space (Quick Look) starts for previews.
+install -Dm755 "$repo/target/release/directlook" "$prefix/bin/directlook"
 install -Dm644 "$repo/crates/rf-app/assets/rustyfiles.png" "$prefix/share/icons/hicolor/256x256/apps/rustyfiles.png"
 install -Dm644 "$here/com.rustyfiles.linux.desktop" "$prefix/share/applications/com.rustyfiles.linux.desktop"
 
