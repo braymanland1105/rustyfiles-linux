@@ -213,6 +213,8 @@ fn ssh(u: &SftpUrl) -> Command {
     if let Some(pw) = password(&u.target())
         && let Some(script) = askpass()
     {
+        // the length only: enough to see that what was typed is not what reached us
+        log::warn!("sftp {}: asking with the saved password ({} characters) through {}", u.target(), pw.chars().count(), script.display());
         c.env("SSH_ASKPASS", &script)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("RF_SFTP_PASSWORD", pw)
@@ -222,7 +224,6 @@ fn ssh(u: &SftpUrl) -> Command {
         if let Some(display) = std::env::var_os("DISPLAY") {
             c.env("DISPLAY", display);
         }
-        log::warn!("sftp {}: asking with the saved password through {}", u.target(), script.display());
     }
     match &u.user {
         Some(user) => c.arg(format!("{user}@{}", u.host)),
