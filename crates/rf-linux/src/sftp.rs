@@ -201,22 +201,31 @@ fn askpass() -> Option<std::path::PathBuf> {
 
 fn ssh(u: &SftpUrl) -> Command {
     let mut c = Command::new("ssh");
-    c.args(["-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"]);
-    c.args(["-o", "BatchMode=yes"]);
-    c.args(["-p", &u.port.to_string()]);
+    c.args(["-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes"]);
+    // Only what the address says: ssh's own config (~/.ssh/config) knows the rest - a host alias's
+    // User and Port, a jump host, an identity file - and forcing them here would break it.
+    if u.port != 22 {
+        c.args(["-p", &u.port.to_string()]);
+    }
     if let Some(pw) = password(&u.target())
         && let Some(script) = askpass()
     {
         c.env("SSH_ASKPASS", script)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("RF_SFTP_PASSWORD", pw)
-            .args(["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1"]);
+            // the password is what the user gave us: keys are not tried until the attempts run out
+            .args(["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password,keyboard-interactive"]);
         // askpass is only used without a terminal; a GUI process has none, but DISPLAY is what ssh looks for
         if let Some(display) = std::env::var_os("DISPLAY") {
             c.env("DISPLAY", display);
         }
     }
-    c.arg(u.login());
+    match &u.user {
+        Some(user) => c.arg(format!("{user}@{}", u.host)),
+        None => c.arg(&u.host),
+    };
+    // nothing to type into: a password question goes through askpass, and without one ssh fails at once
+    c.stdin(std::process::Stdio::null());
     c
 }
 
@@ -254,7 +263,9 @@ pub fn list(url: &str) -> std::io::Result<Vec<Entry>> {
     let path = if u.path.is_empty() { ".".to_string() } else { u.path.clone() };
     let out = ssh(&u).arg("ls").arg("-lA").arg("--").arg(shq(&path)).output()?;
     if !out.status.success() {
-        return Err(error_of(&String::from_utf8_lossy(&out.stderr), &u));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        log::info!("sftp {}: ssh said {}", u.target(), stderr.trim());
+        return Err(error_of(&stderr, &u));
     }
     Ok(crate::ftp::parse_list(&String::from_utf8_lossy(&out.stdout)))
 }
