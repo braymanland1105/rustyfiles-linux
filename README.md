@@ -18,7 +18,7 @@ Built and tested on **CachyOS** (Arch Linux), on Wayland and X11, x86_64.
 - **File operations**: copy, move, rename, new folder/file, undo; delete to the XDG trash (or for good), with conflict dialogs and progress.
 - **Archives**: zip, 7z, tar, rar, iso and more open like folders and can be browsed, extracted and repacked (`rf-archive`).
 - **Finding things**: search, quick filter, folder sizes, disk usage, duplicate finder, hashing.
-- **Previews** on <kbd>Space</kbd>: pictures, text and code, Markdown, HTML, DOCX/ODT/EPUB, and thumbnails from the freedesktop cache and the system's thumbnailers.
+- **Previews** on <kbd>Space</kbd>: pictures, text and code, Markdown, HTML, DOCX/ODT/EPUB, PDFs, and thumbnails from the freedesktop cache and the system's thumbnailers (PDF pages are rendered with poppler).
 - **Drives and servers**: disks and mounts read from sysfs/udev/mountinfo; mounting and ejecting through udisks2; FTP and SFTP servers browsed and changed over the system's OpenSSH (keys, password question, upload, download, rename and delete).
 - **Desktop integration**: opens files with `xdg-open`, clipboard copy/cut/paste, open in terminal, set wallpaper, notifications, drag and drop (Wayland) between rustyfiles and other apps.
 - **Conversion**: pictures, audio (WAV/FLAC/MP3) and pictures to PDF (`rf-convert`).
@@ -49,7 +49,14 @@ sudo pacman -S --needed base-devel vulkan-icd-loader mesa \
 ./packaging/linux/install.sh
 ```
 
-It installs the binary, the icon and the menu entry into `~/.local` (or `$PREFIX`). Details and the optional runtime helpers (`xdg-utils`, `wl-clipboard`/`xclip`, `zenity`/`kdialog`, `udisks2`, `libnotify`) are in [packaging/linux/README.md](packaging/linux/README.md).
+It installs `rustyfiles` and its preview helper `directlook`, the icon and the menu entry into `~/.local` (or `$PREFIX`). Details and the optional runtime helpers (`xdg-utils`, `wl-clipboard`/`xclip`, `zenity`/`kdialog`, `udisks2`, `libnotify`, `poppler-utils`) are in [packaging/linux/README.md](packaging/linux/README.md).
+
+To build a package locally without GitHub Actions:
+
+```sh
+./packaging/linux/build-package.sh          # .deb in dist/
+./packaging/linux/build-package.sh appimage # when appimagetool + squashfs-tools are installed
+```
 
 ## Layout
 

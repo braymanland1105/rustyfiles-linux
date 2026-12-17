@@ -339,6 +339,38 @@ pub(crate) fn split_args(s: &str) -> Vec<String> {
 // The thumbnail of a file
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// The first page of a PDF through our own poppler engine (`pdfinfo` + `pdftocairo`/`pdftoppm`), so PDFs get a
+/// preview even when the desktop has no PDF thumbnailer installed.
+fn pdf_thumbnail(path: &Path, px: u32) -> Option<image::RgbaImage> {
+    let pdf = crate::look::pdf::Pdf::open(path, None).ok()?;
+    if pdf.page_count() == 0 {
+        return None;
+    }
+    let (w, h) = pdf.page_size(0).ok()?;
+    if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    // render so the longer side lands near px (a tall receipt is still only a small, quick render)
+    let width = if h > w { ((px as f32) * (w / h)).round() as u32 } else { px };
+    let bgra = pdf.render(0, width.clamp(16, 2048)).ok()?;
+    if bgra.width == 0 || bgra.height == 0 || bgra.data.len() != (bgra.width * bgra.height * 4) as usize {
+        return None;
+    }
+    let mut rgba = bgra.data;
+    for p in rgba.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let img = image::RgbaImage::from_raw(bgra.width, bgra.height, rgba)?;
+    Some(fit(img, px))
+}
+
+fn system_thumbnail(path: &Path, px: u32) -> Option<image::RgbaImage> {
+    if !has_system_thumbnailer(path) {
+        return None;
+    }
+    run_thumbnailer(path, px).map(|i| fit(i, px)).filter(|i| i.width() > 0)
+}
+
 /// The file's own picture at about `size` px (the longest side), or `None` when it has none we can make.
 pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     thumbnail_in(&cache_root()?, path, size)
@@ -350,16 +382,18 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
         return Some(to_bgra(&fit(img, size)));
     }
     let (_, px) = bucket(size);
-    let raw = ext_of(path).is_some_and(|e| crate::look::decode::is_raw(&e));
+    let ext = ext_of(path);
+    let raw = ext.as_deref().is_some_and(crate::look::decode::is_raw);
+    let pdf = ext.as_deref() == Some("pdf");
     let made = if decodable(path) {
         open_oriented(path).ok().map(|i| fit(i, px))
     } else if raw {
         // a camera RAW file: the preview the camera put inside it
         crate::look::decode::raw_preview(path, px)
-    } else if has_system_thumbnailer(path) {
-        run_thumbnailer(path, px).map(|i| fit(i, px)).filter(|i| i.width() > 0)
+    } else if pdf {
+        pdf_thumbnail(path, px).or_else(|| system_thumbnail(path, px))
     } else {
-        None
+        system_thumbnail(path, px)
     }?;
     write_cached(root, path, size, &made);
     Some(to_bgra(&fit(made, size)))
@@ -368,7 +402,7 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
 /// Whether a file with this extension can get a thumbnail.
 pub fn has_provider(ext: &str) -> bool {
     let p = Path::new("x").with_extension(ext);
-    decodable(&p) || crate::look::decode::is_raw(ext) || has_system_thumbnailer(&p)
+    ext.eq_ignore_ascii_case("pdf") || decodable(&p) || crate::look::decode::is_raw(ext) || has_system_thumbnailer(&p)
 }
 
 #[cfg(test)]
@@ -438,6 +472,26 @@ mod tests {
         let t = thumbnail_in(&cache, &p, 32).unwrap();
         assert_eq!((t.width, t.height), (32, 16));
         assert!(has_provider("cr2"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pdf_shows_its_first_page_as_a_thumbnail() {
+        if !crate::on_path("pdfinfo") || !(crate::on_path("pdftocairo") || crate::on_path("pdftoppm")) {
+            return;
+        }
+        let d = scratch("pdf");
+        let cache = d.join("cache");
+        let p = d.join("doc.pdf");
+        let page = image::RgbaImage::from_pixel(200, 100, image::Rgba([200, 30, 40, 255]));
+        let mut pdf = rf_convert::pdf::PicturePdf::new();
+        pdf.add(page.as_raw(), 200, 100, true, 90).unwrap();
+        std::fs::write(&p, pdf.finish("test")).unwrap();
+        assert!(has_provider("pdf"));
+        let t = thumbnail_in(&cache, &p, 128).unwrap();
+        assert_eq!((t.width, t.height), (128, 64));
+        let i = ((t.height / 2) * t.width + t.width / 2) as usize * 4;
+        assert!(t.data[i + 2] > 150 && t.data[i] < 100, "the page preview is red: {:?}", &t.data[i..i + 4]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
