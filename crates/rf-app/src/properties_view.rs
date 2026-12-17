@@ -748,13 +748,20 @@ impl PropsView {
                 if let Some((archive, inner)) = crate::archive_view::split_inside(&path) {
                     crate::archive_view::folder_size(&archive, &inner, &cancelled)
                 } else {
-                    crate::preview::size_cache().get_or_compute(&path, &cancelled, &mut |_| {}).ok()
+                    match crate::preview::size_cache().get_or_compute(&path, &cancelled, &mut |_| {}) {
+                        Ok(size) => Some(size),
+                        Err(e) => {
+                            log::warn!("properties: folder size of {}: {e}", path.display());
+                            None
+                        }
+                    }
                 }
             });
             cx.spawn(async move |this, cx| {
                 let r = task.await;
                 let _ = this.update(cx, |v, cx| {
-                    v.folder = Some(r);
+                    // a failed measurement becomes "—", not a row that says "Calculating…" forever
+                    v.folder = r.map(Some);
                     cx.notify();
                 });
             })

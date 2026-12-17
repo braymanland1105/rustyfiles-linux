@@ -484,8 +484,57 @@ fn parse_ls_ld(text: &str, name: &str) -> Option<crate::fileinfo::Info> {
     })
 }
 
-/// Totals for everything under an SFTP folder, without following links. Progress is reported after
-/// each folder listed; an unreadable sub-folder is skipped like a local walk does.
+/// `find -exec stat` lines: `%A|%s` per entry, the root itself left out. One connection for the
+/// whole tree (on a network share each new ssh can take a noticeable moment).
+fn parse_find_stat(text: &str) -> Option<crate::foldersize::FolderSize> {
+    let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
+    for line in text.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty()) {
+        let (mode, size) = line.split_once('|')?;
+        let first = mode.chars().next()?;
+        if mode.len() < 10 {
+            return None;
+        }
+        match first {
+            'd' => dirs = dirs.saturating_add(1),
+            '-' => {
+                let n: u64 = size.trim().parse().ok()?;
+                bytes = bytes.saturating_add(n);
+                files = files.saturating_add(1);
+            }
+            // links and special files are neither followed nor counted, as the local walk does
+            'l' | 'c' | 'b' | 'p' | 's' => {}
+            _ => return None,
+        }
+    }
+    Some(crate::foldersize::FolderSize { bytes, files, dirs, allocated: None })
+}
+
+fn fast_folder_size(
+    u: &SftpUrl,
+    root: &str,
+    cancel: &dyn Fn() -> bool,
+) -> std::io::Result<Option<crate::foldersize::FolderSize>> {
+    if cancel() {
+        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let command = format!(
+        "command find {} -mindepth 1 -exec stat -c '%A|%s' -- {{}} +",
+        shq(root)
+    );
+    let out = ssh(u).arg(&command).output()?;
+    if out.status.success() {
+        return Ok(parse_find_stat(&String::from_utf8_lossy(&out.stdout)));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(255) || connection_refused(&stderr) {
+        return Err(failure(u, out.status, &stderr));
+    }
+    log::debug!("sftp folder size: find walk failed, using directory listings: {}", remote_message(&stderr));
+    Ok(None)
+}
+
+/// Totals for everything under an SFTP folder, without following links. It first tries one `find`
+/// pass on the server; an older server without that falls back to walking directory listings.
 pub fn folder_size(
     url: &str,
     cancel: &dyn Fn() -> bool,
@@ -493,6 +542,10 @@ pub fn folder_size(
 ) -> std::io::Result<crate::foldersize::FolderSize> {
     let u = SftpUrl::parse(url).ok_or_else(|| invalid("not an sftp address"))?;
     let root = if u.path.is_empty() { ".".to_string() } else { u.path.clone() };
+    if let Some(size) = fast_folder_size(&u, &root, cancel)? {
+        on_progress(&size);
+        return Ok(size);
+    }
     let mut todo = vec![root];
     let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
     let mut first = true;
@@ -770,6 +823,15 @@ mod tests {
         assert!(!l.is_dir && l.size == 42 && l.modified_ms == 0);
     }
 
+    #[test]
+    fn find_stat_output_gives_folder_totals_without_links() {
+        let text = "drwxr-xr-x|4096\ndrwxr-xr-x|4096\n-rw-r--r--|120\nlrwxrwxrwx|7\n-rw-r--r--|80\n";
+        let size = parse_find_stat(text).unwrap();
+        assert_eq!((size.bytes, size.files, size.dirs), (200, 2, 2));
+        assert_eq!(parse_find_stat("").unwrap().files, 0);
+        assert!(parse_find_stat("not a stat line").is_none());
+    }
+
     /// Needs a server: RF_SFTP_TEST=sftp://user@host/path, signed in with the agent or a key in ~/.ssh, its key in known_hosts.
     /// The folder must be writable; a uniquely named folder is made in it and removed again.
     #[test]
@@ -812,6 +874,11 @@ mod tests {
         let size = folder_size(&url, &|| false, &mut |_| progress += 1).expect("folder size");
         assert_eq!((size.bytes, size.files, size.dirs), (20, 3, 2));
         assert!(progress > 0);
+        let through_platform = crate::foldersize::folder_size(Path::new(&url), &|| false, &mut |_| {}).expect("platform folder size");
+        assert_eq!((through_platform.bytes, through_platform.files, through_platform.dirs), (20, 3, 2));
+        let cache = crate::foldersize::FolderSizeCache::new(32);
+        let cached = cache.get_or_compute(Path::new(&url), &|| false, &mut |_| {}).expect("cached folder size");
+        assert_eq!(cached.bytes, 20);
 
         delete(&format!("{url}/renamed.txt"), false).expect("delete file");
         delete(&format!("{url}/tree"), true).expect("delete tree");
