@@ -603,6 +603,28 @@ pub mod clipboard {
         Text(String),
     }
 
+    #[derive(Default)]
+    struct Internal {
+        files: Option<(Vec<PathBuf>, Transfer)>,
+        text: Option<String>,
+        png: Option<Vec<u8>>,
+    }
+
+    fn internal() -> &'static parking_lot::Mutex<Internal> {
+        static INNER: std::sync::OnceLock<parking_lot::Mutex<Internal>> = std::sync::OnceLock::new();
+        INNER.get_or_init(|| parking_lot::Mutex::new(Internal::default()))
+    }
+
+    fn internal_set_files(state: &mut Internal, paths: &[PathBuf], kind: Transfer) {
+        state.files = Some((paths.to_vec(), kind));
+        state.text = None;
+        state.png = None;
+    }
+
+    fn internal_get_files(state: &Internal) -> Option<(Vec<PathBuf>, Transfer)> {
+        state.files.clone()
+    }
+
     /// Our own changes, so that a cut mark or a paste button can tell the clipboard changed since it looked (the
     /// desktop tools give no sequence number to read).
     static SEQUENCE: AtomicU32 = AtomicU32::new(1);
@@ -700,6 +722,7 @@ pub mod clipboard {
     }
 
     pub fn clear(_owner: isize) -> anyhow::Result<()> {
+        *internal().lock() = Internal::default();
         match tool() {
             Some(Tool::Wl) => {
                 let _ = Command::new("wl-copy").arg("--clear").status();
@@ -721,6 +744,13 @@ pub mod clipboard {
         if paths.is_empty() {
             return clear(_owner);
         }
+        if tool().is_none() {
+            // No wl-clipboard/xclip on the system: keep an in-app clipboard so Ctrl+C/X and
+            // Ctrl+V still work inside RustyFiles.
+            internal_set_files(&mut internal().lock(), paths, kind);
+            SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         let action = if kind == Transfer::Move { "cut" } else { "copy" };
         let mut text = format!("{action}\n");
         for p in paths {
@@ -739,21 +769,32 @@ pub mod clipboard {
     }
 
     pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
-        if let Some(raw) = read("x-special/gnome-copied-files")
-            && let Some(got) = parse_gnome(&String::from_utf8_lossy(&raw))
-        {
-            return Ok(Some(got));
-        }
-        if let Some(raw) = read("text/uri-list") {
-            let paths = parse_uri_list(&String::from_utf8_lossy(&raw));
-            if !paths.is_empty() {
-                return Ok(Some((paths, Transfer::Copy)));
+        let had_tool = tool().is_some();
+        if had_tool {
+            if let Some(raw) = read("x-special/gnome-copied-files")
+                && let Some(got) = parse_gnome(&String::from_utf8_lossy(&raw))
+            {
+                return Ok(Some(got));
             }
+            if let Some(raw) = read("text/uri-list") {
+                let paths = parse_uri_list(&String::from_utf8_lossy(&raw));
+                if !paths.is_empty() {
+                    return Ok(Some((paths, Transfer::Copy)));
+                }
+            }
+            return Ok(None);
         }
-        Ok(None)
+        Ok(internal_get_files(&internal().lock()))
     }
 
     pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> {
+        if tool().is_none() {
+            let state = internal().lock();
+            if let Some(png) = &state.png {
+                return Ok(Some(Content::Png(png.clone())));
+            }
+            return Ok(state.text.as_ref().map(|t| Content::Text(t.clone())));
+        }
         let offered = targets();
         if offered.iter().any(|t| t == "image/png")
             && let Some(raw) = read("image/png")
@@ -765,6 +806,12 @@ pub mod clipboard {
 
     pub fn set_image(_owner: isize, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
         let bytes = if png.is_empty() { encode_png(w, h, rgba)? } else { png.to_vec() };
+        if tool().is_none() {
+            let mut state = internal().lock();
+            *state = Internal { png: Some(bytes), ..Default::default() };
+            SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         write("image/png", &bytes)
     }
 
@@ -850,6 +897,24 @@ pub mod clipboard {
                 [PathBuf::from("/x/a"), PathBuf::from("/y/b")]
             );
             assert!(parse_uri_list("file://otherhost/x").is_empty(), "another machine's path is not ours");
+        }
+
+        #[test]
+        fn the_in_app_clipboard_keeps_files_and_their_cut_or_copy_action() {
+            if tool().is_some() {
+                return;
+            }
+            let files = vec![PathBuf::from("/tmp/rf-clip-a.txt"), PathBuf::from("/tmp/rf-clip-b.txt")];
+            let before = sequence();
+            set_files(0, &files, Transfer::Move).unwrap();
+            assert!(has_files() && can_paste());
+            let (got, kind) = get_files(0).unwrap().unwrap();
+            assert_eq!(got, files);
+            assert_eq!(kind, Transfer::Move);
+            assert!(sequence() > before);
+            clear(0).unwrap();
+            assert!(get_files(0).unwrap().is_none());
+            assert!(!can_paste());
         }
     }
 }
