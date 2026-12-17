@@ -241,6 +241,11 @@ fn ssh(u: &SftpUrl) -> Command {
             script.display()
         );
         log::warn!("sftp {}: password classes: {pattern} (a letter, 9 digit, # symbol, _ space)", u.target());
+        // a hash to compare with: sha256("rustyfiles-sftp:" + the password), the same command run in a terminal says
+        // whether the string here is the one the user means, without either of them being written down
+        use sha2::Digest as _;
+        let hex: String = sha2::Sha256::digest(format!("rustyfiles-sftp:{pw}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        log::warn!("sftp {}: password check: sha256(\"rustyfiles-sftp:\" + password) = {hex}", u.target());
         c.env("SSH_ASKPASS", &script)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("RF_SFTP_PASSWORD", pw)
