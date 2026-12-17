@@ -213,8 +213,26 @@ fn ssh(u: &SftpUrl) -> Command {
     if let Some(pw) = password(&u.target())
         && let Some(script) = askpass()
     {
-        // the length only: enough to see that what was typed is not what reached us
-        log::warn!("sftp {}: asking with the saved password ({} characters) through {}", u.target(), pw.chars().count(), script.display());
+        // the shape only, never the password: its length and kinds, and any character outside ASCII as a
+        // code point (a composed letter and its base + accent look the same but are different bytes)
+        let (mut letters, mut digits, mut other) = (0, 0, 0);
+        for c in pw.chars() {
+            if c.is_alphabetic() {
+                letters += 1;
+            } else if c.is_numeric() {
+                digits += 1;
+            } else {
+                other += 1;
+            }
+        }
+        let non_ascii: Vec<String> = pw.chars().filter(|c| !c.is_ascii()).map(|c| format!("U+{:04X}", c as u32)).collect();
+        log::warn!(
+            "sftp {}: asking with the saved password ({} characters: {letters} letters, {digits} digits, {other} other; non-ASCII: {}) through {}",
+            u.target(),
+            pw.chars().count(),
+            if non_ascii.is_empty() { "none".to_string() } else { non_ascii.join(" ") },
+            script.display()
+        );
         c.env("SSH_ASKPASS", &script)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("RF_SFTP_PASSWORD", pw)
