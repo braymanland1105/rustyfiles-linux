@@ -5635,6 +5635,13 @@ impl Workspace {
                 })));
             }
         }
+        #[cfg(target_os = "linux")]
+        if rf_win::network::is_saved_place(&path) {
+            items.push(Item::action(t!("Ağ sürücüsü bağlantısını kes…"), MenuIcon::Lucide(L::Network), with(|_, _, w, _| {
+                let owner = Self::hwnd(w).unwrap_or(0);
+                std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
+            })));
+        }
         // Flatten folder, as in the file list's menu (Discord: looked for in the folder tree too); not for a drive's root
         if cx.global::<crate::settings::Settings>().show_flatten && path.parent().is_some() {
             items.push(Item::action(

@@ -337,6 +337,9 @@ pub fn mask() -> u32 {
         names.sort();
         names.hash(&mut h);
     }
+    // saved network places (FTP/SFTP in the sidebar's Network section) change the same way as a mount
+    let places = crate::stubs::network::places_file().and_then(|f| std::fs::read(f).ok());
+    places.hash(&mut h);
     let fingerprint = h.finish();
     let mut last = LAST.lock();
     // nothing changed: the full scan (udev files of every partition) is not done again (this runs on the UI thread)
@@ -345,7 +348,11 @@ pub fn mask() -> u32 {
     }
     let n = scan().len();
     let letters: u32 = (0..n).fold(0, |m, i| m | (1 << (letter_of(i) as u32 - 'A' as u32)));
-    let m = letters | ((fingerprint as u32) & 0xFC00_0000);
+    let mut m = letters | ((fingerprint as u32) & 0xFC00_0000);
+    // even when the hash's top bits repeat, a changed fingerprint must wake the callers' poll
+    if m == last.1 && last.1 != 0 {
+        m ^= 1 << 26;
+    }
     *last = (fingerprint, m);
     m
 }

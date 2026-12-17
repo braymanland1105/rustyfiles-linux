@@ -1152,10 +1152,92 @@ pub mod network {
     pub fn sign_in_wanted(_path: &Path, _text: &str) -> bool { false }
     pub fn sign_in(_place: &SignInPlace) -> bool { false }
 
-    pub fn network_shortcuts() -> Vec<(String, PathBuf)> { Vec::new() }
-    // The desktop's own mount service (GVFS, through `gio`) is what connects a server on Linux: it asks for
-    // the password in its own dialog and mounts the share under $XDG_RUNTIME_DIR/gvfs, where the drive list
-    // then shows it. The question and the answer use zenity or kdialog, as the other Linux dialogs do.
+    pub fn network_shortcuts() -> Vec<(String, PathBuf)> {
+        let Some(file) = places_file() else { return Vec::new() };
+        read_places(&file)
+            .into_iter()
+            .map(|url| (place_name(&url), PathBuf::from(url)))
+            .collect()
+    }
+
+    /// Saved FTP/SFTP places the app opens itself (no GVFS needed): one address per line in the
+    /// config folder. The drive poll hashes the file so the sidebar reloads it when it changes.
+    pub(crate) fn places_file() -> Option<PathBuf> {
+        let dir = if let Some(d) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()) {
+            PathBuf::from(d)
+        } else {
+            dirs::config_dir()?.join("rustyfiles")
+        };
+        Some(dir.join("network_places"))
+    }
+
+    fn read_places(file: &Path) -> Vec<String> {
+        let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+        let mut out: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn write_places(file: &Path, places: &[String]) -> std::io::Result<()> {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut text = String::new();
+        for url in places {
+            text.push_str(url.trim());
+            text.push('\n');
+        }
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, file)
+    }
+
+    fn add_place(file: &Path, url: &str) -> std::io::Result<()> {
+        let url = url.trim().to_string();
+        let mut places = read_places(file);
+        if !places.iter().any(|p| p == &url) {
+            places.push(url);
+            places.sort();
+            write_places(file, &places)?;
+        }
+        Ok(())
+    }
+
+    fn remove_place(file: &Path, url: &str) -> std::io::Result<()> {
+        let url = url.trim();
+        let places: Vec<String> = read_places(file).into_iter().filter(|p| p != url).collect();
+        write_places(file, &places)
+    }
+
+    fn place_name(url: &str) -> String {
+        let rest = url.split_once("://").map_or(url, |(_, r)| r);
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let last = crate::ftp::percent_decode(last);
+        if last.is_empty() || last == "." { authority.to_string() } else { format!("{last} ({authority})") }
+    }
+
+    /// Whether `path` is one of the app's saved FTP/SFTP network places.
+    pub fn is_saved_place(path: &Path) -> bool {
+        let Some(file) = places_file() else { return false };
+        read_places(&file).iter().any(|u| Path::new(u) == path)
+    }
+
+    fn is_valid_remote(url: &str) -> bool {
+        if crate::sftp::is_sftp(Path::new(url)) {
+            crate::sftp::SftpUrl::parse(url).is_some()
+        } else if crate::ftp::is_ftp(Path::new(url)) {
+            crate::ftp::Url::parse(url).is_ok()
+        } else {
+            false
+        }
+    }
+    // The desktop's own mount service (GVFS, through `gio`) is what connects an SMB/NFS share on
+    // Linux: it asks for the password in its own dialog and mounts the share under
+    // $XDG_RUNTIME_DIR/gvfs, where the drive list then shows it. FTP and SFTP places are saved for
+    // the app's own server browser instead (GVFS and its backends are often not installed).
+    // The question and the answer use zenity or kdialog, as the other Linux dialogs do.
 
     fn ask_text(title: &str, text: &str) -> Option<String> {
         let out = if crate::on_path("zenity") {
@@ -1198,17 +1280,32 @@ pub mod network {
         }
     }
 
-    /// Connects a server: the address (smb://server/share, sftp://user@host/folder, ftp://... or just
-    /// server/share for SMB) is mounted by the desktop's mount service.
+    /// Connects a server: FTP and SFTP addresses are saved as app network places (shown under
+    /// Network in the sidebar); SMB and NFS addresses go through the desktop's mount service.
     pub fn map_drive_dialog(_owner: isize) {
-        let Some(address) = ask_text("Connect to a server", "Address (smb://server/share, sftp://user@host/folder, ftp://…):") else { return };
+        let Some(address) = ask_text("Connect to a server", "Address (sftp://user@host/folder, ftp://…, smb://server/share):") else { return };
         let address = address.trim();
         let url = if address.contains("://") {
-            address.to_string()
+            address.trim_end_matches('/').to_string()
         } else {
             // a Windows-style name of an SMB share
             format!("smb://{}", address.trim_start_matches("//").trim_end_matches('/'))
         };
+        if is_valid_remote(&url) {
+            let Some(file) = places_file() else {
+                tell("Could not connect", "No config folder for saved network places.");
+                return;
+            };
+            match add_place(&file, &url) {
+                Ok(()) => tell("Connected", &format!("{url} is connected: it appears under Network.")),
+                Err(e) => tell("Could not connect", &e.to_string()),
+            }
+            return;
+        }
+        if url.starts_with("sftp://") || url.starts_with("ftp://") || url.starts_with("SFTP://") || url.starts_with("FTP://") {
+            tell("Could not connect", "The address is not valid. Use sftp://user@host/folder or ftp://host/folder.");
+            return;
+        }
         let out = std::process::Command::new("gio").args(["mount", &url]).output();
         match out {
             Ok(o) if o.status.success() => tell("Connected", &format!("{url} is connected: it appears under Drives.")),
@@ -1217,18 +1314,20 @@ pub mod network {
         }
     }
 
-    /// Disconnects one of the mounted network places.
+    /// Disconnects one of the mounted network places, or forgets a saved FTP/SFTP place.
     pub fn disconnect_drive_dialog(_owner: isize) {
         let text = std::process::Command::new("gio")
             .args(["mount", "-l"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        let mut uris: Vec<String> = text
+        let mounted: Vec<String> = text
             .lines()
             .filter_map(|l| l.split_once("-> ").map(|(_, u)| u.trim().trim_end_matches('/').to_string()))
             .filter(|u| !u.is_empty() && !u.starts_with("file://"))
             .collect();
+        let saved = places_file().map(|f| read_places(&f)).unwrap_or_default();
+        let mut uris: Vec<String> = saved.iter().chain(mounted.iter()).cloned().collect();
         uris.sort();
         uris.dedup();
         if uris.is_empty() {
@@ -1236,8 +1335,47 @@ pub mod network {
             return;
         }
         let Some(chosen) = ask_choice("Disconnect a network drive", "Which one?", &uris) else { return };
-        if let Err(e) = std::process::Command::new("gio").args(["mount", "-u", &chosen]).status() {
-            tell("Could not disconnect", &e.to_string());
+        let mut error = None;
+        if saved.contains(&chosen)
+            && let Some(file) = places_file()
+            && let Err(e) = remove_place(&file, &chosen)
+        {
+            error = Some(e.to_string());
+        }
+        if mounted.contains(&chosen)
+            && let Err(e) = std::process::Command::new("gio").args(["mount", "-u", &chosen]).status()
+        {
+            error = Some(e.to_string());
+        }
+        if let Some(e) = error {
+            tell("Could not disconnect", &e);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn saved_places_round_trip_and_get_readable_names() {
+            let dir = std::env::temp_dir().join(format!("rf-linux-netplaces-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let file = dir.join("network_places");
+            add_place(&file, "sftp://ada@nas/home/ada/My Files").unwrap();
+            add_place(&file, "ftp://nas/pub").unwrap();
+            add_place(&file, "sftp://ada@nas/home/ada/My Files").unwrap();
+            assert_eq!(
+                read_places(&file),
+                vec!["ftp://nas/pub".to_string(), "sftp://ada@nas/home/ada/My Files".to_string()]
+            );
+            assert_eq!(place_name("sftp://ada@nas/home/ada/My Files"), "My Files (ada@nas)");
+            assert_eq!(place_name("sftp://ada@nas"), "ada@nas");
+            assert!(is_valid_remote("sftp://ada@nas/home"));
+            assert!(is_valid_remote("ftp://nas/pub"));
+            assert!(!is_valid_remote("sftp:///nothing"));
+            remove_place(&file, "ftp://nas/pub").unwrap();
+            assert_eq!(read_places(&file), vec!["sftp://ada@nas/home/ada/My Files".to_string()]);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
