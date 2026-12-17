@@ -576,7 +576,7 @@ impl FolderView {
         }
         // in the normal menu too when several items in a plain folder are selected (issue 3041: the website names this command
         // but only the full menu showed it and Show more options holds the shell rows only)
-        let plain_folder = matches!(self.location(), Location::Path(_)) && !rf_win::ftp::is_ftp(dir) && rf_win::network::server_root(dir).is_none();
+        let plain_folder = matches!(self.location(), Location::Path(_)) && !rf_win::ftp::is_remote(dir) && rf_win::network::server_root(dir).is_none();
         if !self.is_search() && !in_archive && (full || (items.len() > 1 && plain_folder)) {
             let sel = items.to_vec();
             v.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
@@ -830,7 +830,7 @@ impl FolderView {
         // "Move to a folder": the selection into one of this folder's own folders, or into a new one made for it, without opening
         // the folder or cutting and pasting. Only in a plain folder: search results come from many folders, and an FTP server or a
         // server's list of shares takes no move (as the other pane's move does not). A switch in Settings, off by default
-        if mp.move_to && !in_archive && matches!(self.location(), Location::Path(_)) && !rf_win::ftp::is_ftp(dir) && rf_win::network::server_root(dir).is_none() {
+        if mp.move_to && !in_archive && matches!(self.location(), Location::Path(_)) && !rf_win::ftp::is_remote(dir) && rf_win::network::server_root(dir).is_none() {
             v.push(Item::sub(t!("Klasöre taşı"), icon(L::FolderInput), self.move_to_items(me, dir, items)));
         }
         if self.dual && !in_archive {

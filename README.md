@@ -19,7 +19,7 @@ Built and tested on **CachyOS** (Arch Linux), on Wayland and X11, x86_64.
 - **Archives**: zip, 7z, tar, rar, iso and more open like folders and can be browsed, extracted and repacked (`rf-archive`).
 - **Finding things**: search, quick filter, folder sizes, disk usage, duplicate finder, hashing.
 - **Previews** on <kbd>Space</kbd>: pictures, text and code, Markdown, HTML, DOCX/ODT/EPUB, and thumbnails from the freedesktop cache and the system's thumbnailers.
-- **Drives**: disks and mounts read from sysfs/udev/mountinfo; mounting and ejecting through udisks2.
+- **Drives and servers**: disks and mounts read from sysfs/udev/mountinfo; mounting and ejecting through udisks2; FTP and SFTP servers browsed and changed over the system's OpenSSH (keys, password question, upload, download, rename and delete).
 - **Desktop integration**: opens files with `xdg-open`, clipboard copy/cut/paste, open in terminal, set wallpaper, notifications, drag and drop (Wayland) between rustyfiles and other apps.
 - **Conversion**: pictures, audio (WAV/FLAC/MP3) and pictures to PDF (`rf-convert`).
 
@@ -27,7 +27,6 @@ Built and tested on **CachyOS** (Arch Linux), on Wayland and X11, x86_64.
 
 - **Global hotkeys and a tray icon**: on Wayland both are desktop-specific (a shortcut portal, StatusNotifierItem). The app works without them; starting it again brings the running window forward.
 - **Full RAW decoding**: RAW camera files show the preview the camera embedded in them; developing the picture needs a RAW decoder.
-- **SFTP is read-only** (as the app's design has it): servers are browsed, with their key and password questions; transfers are not made.
 - **Video conversion needs `ffmpeg`** (and PDF preview `poppler`): they are the desktop's tools, not bundled.
 - The Windows shell replacement (dock, desktop cover, switcher, taskbar hiding) is not part of the Linux build.
 

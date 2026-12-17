@@ -1,12 +1,11 @@
-//! SFTP folders, browsed through the system's OpenSSH (`ssh`): a listing is `ls -lA` on the server.
-//!
-//! The app is read-only on these folders (transfers are a later issue), so listing is all that is
-//! asked of the platform. Keys and the ssh-agent work as they do in a terminal; a password the
-//! user types is handed to ssh through an askpass helper (never on a command line), and a server
-//! whose key is not known yet is asked about, then trusted by writing it into `known_hosts`.
+//! SFTP folders, browsed and changed through the system's OpenSSH (`ssh`): a listing is `ls -lA`
+//! on the server and transfers use the server's ordinary file commands. Keys and the ssh-agent
+//! work as they do in a terminal; a password the user types is handed to ssh through an askpass
+//! helper (never on a command line), and a server whose key is not known yet is asked about, then
+//! trusted by writing it into `known_hosts`.
 
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use rf_core::Entry;
 
@@ -264,34 +263,273 @@ fn shq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// One step in a directory on the server: `name` inside `dir` (`dir` may be empty for the login folder).
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{}", dir.trim_end_matches('/'), name)
+    }
+}
+
+/// The last part of a server path as a local name (for downloads).
+fn leaf_name(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "sftp".into())
+}
+
+/// Whether a server entry can be made inside a local folder without stepping out of it.
+fn safe_leaf(name: &str) -> std::io::Result<&str> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(invalid("unsafe sftp entry name"));
+    }
+    Ok(name)
+}
+
+fn valid_name(name: &str) -> std::io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(invalid("invalid sftp entry name"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Running remote commands
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn log_ssh_failure(u: &SftpUrl, stderr: &str) {
+    // the authentication steps only: which methods were offered and tried (never the password)
+    let trace: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            l.contains("Authenticating to")
+                || l.contains("Authentications that can continue")
+                || l.contains("Next authentication method")
+                || l.contains("Authenticated to")
+                || l.contains("Offering ")
+                || l.contains("Will attempt key")
+        })
+        .collect();
+    if !trace.is_empty() {
+        log::warn!("sftp {}: ssh trace: {}", u.target(), trace.join(" | "));
+    }
+    log::warn!("sftp {}: ssh said {}", u.target(), stderr.lines().last().unwrap_or("").trim());
+}
+
+/// Whether ssh itself refused the connection or sign-in (rather than the remote command failing,
+/// such as a file the user may not write: that must not ask for a password again).
+fn connection_refused(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("host key verification failed")
+        || low.contains("remote host identification has changed")
+        || low.contains("no matching host key")
+        || low.contains("no ed25519 host key is known")
+        || low.contains("no ecdsa host key is known")
+        || low.contains("no rsa host key is known")
+        || low.contains("permission denied (")
+        || low.contains("permission denied, please try again")
+        || low.contains("no more authentication methods")
+        || low.contains("authentication failed")
+        || low.contains("too many authentication failures")
+}
+
+/// The remote program's own error, without ssh's debug trace.
+fn remote_message(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("debug")).collect();
+    let tail: Vec<&str> = lines.iter().rev().take(3).rev().copied().collect();
+    if tail.is_empty() { "ssh command failed".to_string() } else { tail.join("\n") }
+}
+
+fn failure(u: &SftpUrl, status: std::process::ExitStatus, stderr: &str) -> std::io::Error {
+    log_ssh_failure(u, stderr);
+    if status.code() == Some(255) || connection_refused(stderr) {
+        error_of(stderr, u)
+    } else {
+        std::io::Error::other(remote_message(stderr))
+    }
+}
+
+fn run(u: &SftpUrl, command: &str) -> std::io::Result<std::process::Output> {
+    let out = ssh(u).arg(command).output()?;
+    if !out.status.success() {
+        return Err(failure(u, out.status, &String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Listing
 // ---------------------------------------------------------------------------------------------------------------------
 
+fn list_at(u: &SftpUrl, path: &str) -> std::io::Result<Vec<Entry>> {
+    // `command` skips aliases and shell functions (a login shell may wrap `ls` in a colouring tool)
+    let out = ssh(u).arg("command").arg("ls").arg("-lA").arg("--").arg(shq(path)).output()?;
+    if !out.status.success() {
+        return Err(failure(u, out.status, &String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(crate::ftp::parse_list(&String::from_utf8_lossy(&out.stdout)))
+}
+
 pub fn list(url: &str) -> std::io::Result<Vec<Entry>> {
     let u = SftpUrl::parse(url).ok_or_else(|| invalid("not an sftp address"))?;
     let path = if u.path.is_empty() { ".".to_string() } else { u.path.clone() };
-    let out = ssh(&u).arg("ls").arg("-lA").arg("--").arg(shq(&path)).output()?;
+    list_at(&u, &path)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Transfers
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn download_at(u: &SftpUrl, remote: &str, dest: &Path) -> std::io::Result<()> {
+    let file = std::fs::File::create(dest)?;
+    let child = ssh(u)
+        .arg(format!("command cat -- {}", shq(remote)))
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let out = child.wait_with_output()?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        // the authentication steps only: which methods were offered and tried (never the password)
-        let trace: Vec<&str> = stderr
-            .lines()
-            .map(str::trim)
-            .filter(|l| {
-                l.contains("Authenticating to")
-                    || l.contains("Authentications that can continue")
-                    || l.contains("Next authentication method")
-                    || l.contains("Authenticated to")
-                    || l.contains("Offering ")
-                    || l.contains("Will attempt key")
-            })
-            .collect();
-        log::warn!("sftp {}: ssh trace: {}", u.target(), trace.join(" | "));
-        log::warn!("sftp {}: ssh said {}", u.target(), stderr.lines().last().unwrap_or("").trim());
-        return Err(error_of(&stderr, &u));
+        let _ = std::fs::remove_file(dest);
+        return Err(failure(u, out.status, &String::from_utf8_lossy(&out.stderr)));
     }
-    Ok(crate::ftp::parse_list(&String::from_utf8_lossy(&out.stdout)))
+    Ok(())
+}
+
+pub fn download(url: &str, dest: &Path) -> std::io::Result<()> {
+    let u = SftpUrl::parse(url).ok_or_else(|| invalid("not an sftp address"))?;
+    if u.path.is_empty() {
+        return Err(invalid("not a file on the sftp server"));
+    }
+    download_at(&u, &u.path, dest)
+}
+
+fn fetch(u: &SftpUrl, remote: &str, is_dir: bool, local: &Path, depth: u32) -> std::io::Result<()> {
+    if depth > 64 {
+        return Err(std::io::Error::other("sftp download: folders too deep"));
+    }
+    if !is_dir {
+        return download_at(u, remote, local);
+    }
+    std::fs::create_dir_all(local)?;
+    for e in list_at(u, remote)? {
+        let Ok(leaf) = safe_leaf(&e.name) else {
+            log::warn!("sftp download: left out {:?} in {remote}", e.name);
+            continue;
+        };
+        fetch(u, &join(remote, leaf), e.is_dir(), &local.join(leaf), depth + 1)?;
+    }
+    Ok(())
+}
+
+pub fn download_into(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<PathBuf> {
+    let u = SftpUrl::parse(url).ok_or_else(|| invalid("not an sftp address"))?;
+    let name = leaf_name(&u.path);
+    let target = dest_dir.join(safe_leaf(&name)?);
+    let remote = if u.path.is_empty() { ".".to_string() } else { u.path.clone() };
+    fetch(&u, &remote, is_dir, &target, 0)?;
+    Ok(target)
+}
+
+fn upload_at(local: &Path, u: &SftpUrl, remote: &str) -> std::io::Result<()> {
+    let mut src = std::fs::File::open(local)?;
+    let mut child = ssh(u)
+        .arg(format!("command cat > {}", shq(remote)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let copied = match child.stdin.take() {
+        Some(mut stdin) => std::io::copy(&mut src, &mut stdin),
+        None => Ok(0),
+    };
+    let out = child.wait_with_output()?;
+    // a refused sign-in closes the pipe early: report the question, not the broken pipe
+    if !out.status.success() {
+        return Err(failure(u, out.status, &String::from_utf8_lossy(&out.stderr)));
+    }
+    copied?;
+    Ok(())
+}
+
+pub fn upload(local: &Path, dir_url: &str) -> std::io::Result<()> {
+    let u = SftpUrl::parse(dir_url).ok_or_else(|| invalid("not an sftp address"))?;
+    let name = local.file_name().ok_or_else(|| invalid("the file has no name"))?.to_string_lossy();
+    upload_at(local, &u, &join(&u.path, &name))
+}
+
+fn upload_tree_at(local: &Path, u: &SftpUrl, remote_dir: &str, depth: u32) -> std::io::Result<()> {
+    if depth > 64 {
+        return Err(std::io::Error::other("sftp upload: folders too deep"));
+    }
+    if local.is_dir() {
+        let name = local.file_name().ok_or_else(|| invalid("the folder has no name"))?.to_string_lossy();
+        let here = join(remote_dir, &name);
+        if let Err(e) = run(u, &format!("command mkdir -- {}", shq(&here))) {
+            // an existing folder is fine
+            log::debug!("sftp: mkdir {here}: {e}");
+        }
+        for child in std::fs::read_dir(local)? {
+            upload_tree_at(&child?.path(), u, &here, depth + 1)?;
+        }
+    } else {
+        let name = local.file_name().ok_or_else(|| invalid("the file has no name"))?.to_string_lossy();
+        upload_at(local, u, &join(remote_dir, &name))?;
+    }
+    Ok(())
+}
+
+pub fn upload_tree(local: &Path, dir_url: &str) -> std::io::Result<()> {
+    let u = SftpUrl::parse(dir_url).ok_or_else(|| invalid("not an sftp address"))?;
+    upload_tree_at(local, &u, &u.path, 0)
+}
+
+pub fn delete(url: &str, is_dir: bool) -> std::io::Result<()> {
+    let _ = is_dir;
+    let u = SftpUrl::parse(url).ok_or_else(|| invalid("not an sftp address"))?;
+    if u.path.is_empty() || u.path == "/" {
+        return Err(invalid("refusing to delete the server root"));
+    }
+    // recursive works for a file too, and for a folder whose kind the caller could not tell (a sidebar folder)
+    run(&u, &format!("command rm -rf -- {}", shq(&u.path)))?;
+    Ok(())
+}
+
+pub fn make_dir(dir_url: &str, name: &str) -> std::io::Result<()> {
+    valid_name(name)?;
+    let u = SftpUrl::parse(dir_url).ok_or_else(|| invalid("not an sftp address"))?;
+    let target = join(&u.path, name);
+    run(&u, &format!("command mkdir -- {}", shq(&target)))?;
+    Ok(())
+}
+
+pub fn rename(url: &str, new_name: &str) -> std::io::Result<()> {
+    valid_name(new_name)?;
+    let u = SftpUrl::parse(url).ok_or_else(|| invalid("not an sftp address"))?;
+    if u.path.is_empty() || u.path == "/" {
+        return Err(invalid("the server root cannot be renamed"));
+    }
+    let parent = match u.path.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => u.path[..i].to_string(),
+        None => String::new(),
+    };
+    let target = join(&parent, new_name);
+    let (from_q, to_q) = (shq(&u.path), shq(&target));
+    // never write over another item (a case-only rename may point at the same entry on a server that folds case).
+    // The check is a command of its own: a compound shell statement would break under a login shell that is not sh.
+    if u.path.to_lowercase() != target.to_lowercase() {
+        let check = ssh(&u).arg(format!("command ls -d -- {to_q}")).output()?;
+        if check.status.code() == Some(255) || connection_refused(&String::from_utf8_lossy(&check.stderr)) {
+            return Err(failure(&u, check.status, &String::from_utf8_lossy(&check.stderr)));
+        }
+        if check.status.success() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file with that name already exists"));
+        }
+    }
+    run(&u, &format!("command mv -- {from_q} {to_q}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -342,10 +580,79 @@ mod tests {
     }
 
     #[test]
+    fn a_file_the_server_refuses_is_not_taken_for_a_sign_in_question() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let u = SftpUrl { host: "nas".into(), port: 22, user: Some("ada".into()), path: String::new() };
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        let e = failure(&u, status, "debug1: sending command\ncommand cat: /readonly/a.txt: Permission denied\n");
+        assert_eq!(Question::decode(&e.to_string()), None);
+        assert!(e.to_string().contains("Permission denied"), "{e}");
+        let refused = failure(&u, status, "ada@nas: Permission denied (publickey,password).");
+        assert_eq!(
+            Question::decode(&refused.to_string()),
+            Some(Question::Password { target: "ada@nas:22".into(), wrong: false, keys: true })
+        );
+    }
+
+    #[test]
     fn the_login_name_is_read_from_the_target() {
         assert_eq!(target_host("ada@nas:2222"), ("nas".to_string(), 2222));
         assert_eq!(target_host("nas"), ("nas".to_string(), 22));
         assert_eq!(known_hosts_name("nas", 22), "nas");
         assert_eq!(known_hosts_name("nas", 2222), "[nas]:2222");
+    }
+
+    #[test]
+    fn remote_paths_join_at_the_root_and_at_the_login_folder() {
+        assert_eq!(join("", "a.txt"), "a.txt");
+        assert_eq!(join("/", "a.txt"), "/a.txt");
+        assert_eq!(join("/home/ada", "a.txt"), "/home/ada/a.txt");
+        assert_eq!(join("/home/ada/", "a.txt"), "/home/ada/a.txt");
+        assert!(valid_name("a.txt").is_ok());
+        for bad in ["", ".", "..", "a/b", "a\0b"] {
+            assert!(valid_name(bad).is_err(), "{bad:?}");
+            assert!(safe_leaf(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Needs a server: RF_SFTP_TEST=sftp://user@host/path, signed in with the agent or a key in ~/.ssh, its key in known_hosts.
+    /// The folder must be writable; a uniquely named folder is made in it and removed again.
+    #[test]
+    fn live_server_can_be_written() {
+        let Ok(base) = std::env::var("RF_SFTP_TEST") else { return };
+        let base = base.trim_end_matches('/').to_string();
+        let tag = format!("rf-write-{}", std::process::id());
+        let url = format!("{base}/{tag}");
+        make_dir(&base, &tag).expect("mkdir");
+        let tmpdir = std::env::temp_dir().join(format!("rf-sftp-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmpdir);
+        std::fs::create_dir_all(tmpdir.join("tree/inner")).unwrap();
+        std::fs::write(tmpdir.join("up.txt"), b"hello sftp").unwrap();
+        std::fs::write(tmpdir.join("tree/inner/deep.bin"), [0u8, 1, 2, 255]).unwrap();
+
+        upload(&tmpdir.join("up.txt"), &url).expect("upload");
+        let got = tmpdir.join("got.txt");
+        download(&format!("{url}/up.txt"), &got).expect("download");
+        assert_eq!(std::fs::read(&got).unwrap(), b"hello sftp");
+        let quoted = tmpdir.join("it's a file.txt");
+        std::fs::write(&quoted, b"quoted").unwrap();
+        upload(&quoted, &url).expect("upload with an apostrophe");
+        rename(&format!("{url}/up.txt"), "renamed.txt").expect("rename");
+        make_dir(&url, "tree").unwrap();
+        let err = rename(&format!("{url}/renamed.txt"), "tree").expect_err("an existing name is not replaced");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        let listed = list(&url).expect("list");
+        assert!(listed.iter().any(|e| e.name.to_string() == "renamed.txt"));
+        assert!(listed.iter().any(|e| e.name.to_string() == "it's a file.txt"));
+
+        upload_tree(&tmpdir.join("tree"), &url).expect("upload tree");
+        let out = tmpdir.join("out");
+        download_into(&format!("{url}/tree"), true, &out).expect("download tree");
+        assert_eq!(std::fs::read(out.join("tree/inner/deep.bin")).unwrap(), [0u8, 1, 2, 255]);
+
+        delete(&format!("{url}/renamed.txt"), false).expect("delete file");
+        delete(&format!("{url}/tree"), true).expect("delete tree");
+        delete(&url, true).expect("delete folder");
+        let _ = std::fs::remove_dir_all(&tmpdir);
     }
 }

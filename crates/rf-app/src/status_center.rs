@@ -1170,10 +1170,11 @@ fn transfer_now(
         copy_out_of_archive(cx, sources, dest);
         return;
     }
-    // onto an FTP server: the server's own upload, folders with all they hold (Windows' FTP folder cannot be reached through its
-    // engine, issue 223); a move deletes the local items once they are all up
-    if rf_win::ftp::is_ftp(&dest) {
+    // onto an FTP or SFTP server: the server's own upload, folders with all they hold (Windows' FTP folder cannot be reached through
+    // its engine, issue 223); a move deletes the local items once they are all up
+    if crate::remote::is_writable_remote(&dest) {
         let url = dest.to_string_lossy().replace('\\', "/");
+        let refresh_dir = dest.clone();
         let title = format!("{}: {} → {}", t!("Kopyalanıyor"), named(&sources), short(&dest));
         let (reread, noted) = reread_after();
         let on_done: OnDone = Box::new(move |_, cx: &mut App| {
@@ -1181,6 +1182,7 @@ fn transfer_now(
                 f(Vec::new(), cx);
             }
             reread(cx);
+            crate::workspace::refresh_dir_everywhere(&refresh_dir, cx);
         });
         start_with(
             cx,
@@ -1188,7 +1190,7 @@ fn transfer_now(
             move |_| {
                 noted.note(kind, &sources, &dest);
                 for s in &sources {
-                    rf_win::ftp::upload_tree(s, &url)?;
+                    crate::remote::upload_tree(s, &url)?;
                 }
                 if kind == Transfer::Move {
                     fileops::delete(&sources, false)?;
@@ -1939,7 +1941,7 @@ pub fn convert_tables(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf
 
 /// A place only Windows' own engine reaches: an item of a shell folder (a phone's, `::{...}`) or of an FTP server.
 fn is_shell_name(p: &std::path::Path) -> bool {
-    p.to_string_lossy().starts_with("::") || rf_win::ftp::is_ftp(p)
+    p.to_string_lossy().starts_with("::") || rf_win::ftp::is_ftp(p) || rf_win::sftp::is_sftp(p)
 }
 
 /// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`.

@@ -145,11 +145,11 @@ impl crate::folder_view::FolderView {
     }
 }
 
-/// Ctrl+C / Ctrl+X on items of an FTP server, (address, is a folder): as a phone's, they are downloaded into a fresh temp folder
-/// (by the server's own transfer, Windows' FTP folder cannot be asked for that through its engine) and those copies go on the
+/// Ctrl+C / Ctrl+X on items of an FTP or SFTP server, (address, is a folder): as a phone's, they are downloaded into a fresh temp
+/// folder (by the server's own transfer, Windows' FTP folder cannot be asked for that through its engine) and those copies go on the
 /// clipboard; a cut deletes them from the server once a paste has moved the copies away (issue 223: the clipboard got the `ftp://`
 /// addresses, which no paste can use).
-pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
+pub fn copy_remote(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
     if items.is_empty() {
         return;
     }
@@ -168,11 +168,11 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
         let _pending = pending;
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dest = crate::archive_view::temp_root().join(format!("ftp-{stamp:x}"));
+        let dest = crate::archive_view::temp_root().join(format!("remote-{stamp:x}"));
         std::fs::create_dir_all(&dest)?;
         let mut real = Vec::new();
         for (url, is_dir) in &items {
-            real.push(rf_win::ftp::download_into(url, *is_dir, &dest)?);
+            real.push(crate::remote::download_into(url, *is_dir, &dest)?);
         }
         if rf_win::clipboard::sequence() != seq {
             return Ok(true);
@@ -188,7 +188,7 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
             std::thread::spawn(move || {
                 delete_once_moved(real, ours, move || {
                     for (url, is_dir) in &items {
-                        rf_win::ftp::delete(url, *is_dir)?;
+                        crate::remote::delete(url, *is_dir)?;
                     }
                     Ok(())
                 })
