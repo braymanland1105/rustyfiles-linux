@@ -128,6 +128,9 @@ fn password(target: &str) -> Option<String> {
 
 /// The password the user typed for `target` (host and user as [`SftpUrl::target`] gives them).
 pub fn set_password(target: &str, password: String) {
+    // a pasted password often carries the line end of where it came from; a terminal's Enter is
+    // not part of the password it ends
+    let password = password.trim_end_matches(['\r', '\n']).to_string();
     let mut all = PASSWORDS.lock();
     all.get_or_insert_with(Default::default).insert(target.to_string(), password);
 }
@@ -296,6 +299,16 @@ mod tests {
             assert_eq!(Question::decode(&q.encode()), Some(q));
         }
         assert_eq!(Question::decode("something else"), None);
+    }
+
+    #[test]
+    fn a_pasted_passwords_line_end_is_not_part_of_it() {
+        let target = "test@host:22";
+        set_password(target, "secret\r\n".into());
+        assert_eq!(password(target).as_deref(), Some("secret"));
+        // spaces are part of a password
+        set_password(target, " with space ".into());
+        assert_eq!(password(target).as_deref(), Some(" with space "));
     }
 
     #[test]
