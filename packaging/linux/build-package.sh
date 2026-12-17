@@ -2,8 +2,9 @@
 # Builds a local Linux package for rustyfiles (with directlook beside it) into dist/:
 #   ./packaging/linux/build-package.sh            # .deb (works with just ar, tar and gzip)
 #   ./packaging/linux/build-package.sh deb
-#   ./packaging/linux/build-package.sh appimage   # needs appimagetool (and squashfs-tools)
+#   ./packaging/linux/build-package.sh appimage   # needs appimagetool in PATH
 #   ./packaging/linux/build-package.sh all
+# The official appimagetool AppImage bundles mksquashfs; no squashfs-tools package is needed.
 # Nothing is uploaded and no GitHub Actions are used.
 set -eu
 
@@ -95,12 +96,12 @@ EOF
 }
 
 build_appimage() {
-    for tool in appimagetool mksquashfs; do
-        if ! command -v "$tool" >/dev/null 2>&1; then
-            echo "AppImage needs '$tool' (e.g. pacman -S appimagetool squashfs-tools), not found." >&2
-            return 1
-        fi
-    done
+    if ! command -v appimagetool >/dev/null 2>&1; then
+        echo "AppImage needs 'appimagetool' in PATH. Download the official AppImage from" >&2
+        echo "https://github.com/AppImage/appimagetool/releases (it bundles mksquashfs)," >&2
+        echo "chmod +x it and put it in ~/.local/bin, or set APPIMAGE_EXTRACT_AND_RUN=1 if FUSE is unavailable." >&2
+        return 1
+    fi
     work=$(mktemp -d "${TMPDIR:-/tmp}/rustyfiles-appimage.XXXXXX")
     trap 'rm -rf "$work"' EXIT HUP INT TERM
     appdir="$work/RustyFiles.AppDir"
@@ -120,7 +121,11 @@ EOF
     chmod 755 "$appdir/AppRun"
     out="$dist/rustyfiles_${version}_${app_arch}.AppImage"
     rm -f "$out"
-    (cd "$work" && ARCH="$app_arch" appimagetool --no-appstream "$appdir" "$out")
+    if [ -n "${APPIMAGETOOL_RUNTIME_FILE:-}" ]; then
+        (cd "$work" && ARCH="$app_arch" appimagetool --no-appstream --runtime-file "$APPIMAGETOOL_RUNTIME_FILE" "$appdir" "$out")
+    else
+        (cd "$work" && ARCH="$app_arch" appimagetool --no-appstream "$appdir" "$out")
+    fi
     rm -rf "$work"
     trap - EXIT HUP INT TERM
     echo "wrote $out"

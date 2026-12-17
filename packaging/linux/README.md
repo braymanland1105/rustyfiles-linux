@@ -31,7 +31,7 @@ system-wide instead.
 
 ```sh
 ./packaging/linux/build-package.sh          # .deb in dist/
-./packaging/linux/build-package.sh appimage # needs appimagetool + squashfs-tools
+./packaging/linux/build-package.sh appimage # .AppImage in dist/ (needs appimagetool)
 ```
 
 The `.deb` route needs only `ar`, `tar` and `gzip` (all present on CachyOS), so
@@ -41,8 +41,21 @@ it also works without `dpkg-deb`. On Debian/Ubuntu install it with:
 sudo apt install ./dist/rustyfiles_*.deb
 ```
 
-The AppImage route checks for `appimagetool` and `mksquashfs`; if they are not
-installed the script says so instead of fetching anything from the internet.
+The AppImage route needs `appimagetool` in `PATH`. It is not in the Arch/CachyOS
+repositories; download the official single-file tool (it bundles `mksquashfs`):
+
+```sh
+mkdir -p ~/.local/bin
+curl -L -o ~/.local/bin/appimagetool \
+  https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+chmod +x ~/.local/bin/appimagetool
+```
+
+If FUSE is not available, run the build with `APPIMAGE_EXTRACT_AND_RUN=1`
+appended to the script command. `appimagetool` fetches the AppImage runtime
+from GitHub the first time; to use a local runtime file, set
+`APPIMAGETOOL_RUNTIME_FILE=/path/to/runtime-x86_64` (the script passes it as
+`--runtime-file`).
 
 ## Runtime helpers (all optional, each enables a feature)
 
