@@ -210,7 +210,7 @@ fn ssh(u: &SftpUrl) -> Command {
     if let Some(pw) = password(&u.target())
         && let Some(script) = askpass()
     {
-        c.env("SSH_ASKPASS", script)
+        c.env("SSH_ASKPASS", &script)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("RF_SFTP_PASSWORD", pw)
             // the password is what the user gave us: keys are not tried until the attempts run out
