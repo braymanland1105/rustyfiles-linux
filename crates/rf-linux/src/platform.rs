@@ -3892,11 +3892,87 @@ pub mod handover {
         Some(reply.trim() == "ok")
     }
 
-    /// Brings the running window forward: Wayland gives no program that right, Hyprland's own command does.
+    /// The class of our window as the compositors name it: the binary's ("rustyfiles"), and the desktop
+    /// entry's `StartupWMClass` some of them use ("com.rustyfiles.linux").
+    const WINDOW_CLASSES: [&str; 2] = ["rustyfiles", "com.rustyfiles.linux"];
+
+    /// The KWin script that brings our window forward: it unminimizes and activates every window of
+    /// ours. Wayland gives no program the right to activate another's window, and the running copy
+    /// has no fresh user interaction for `xdg_activation` to accept; KWin's own scripting API does
+    /// it (the same way kdotool does).
+    const KWIN_RAISE: &str = concat!(
+        "const wins = workspace.stackingOrder;\n",
+        "for (const w of wins) {\n",
+        "    const c = (w.resourceClass || '').toLowerCase();\n",
+        "    if (c === 'rustyfiles' || c === 'com.rustyfiles.linux') {\n",
+        "        w.minimized = false;\n",
+        "        workspace.activeWindow = w;\n",
+        "    }\n",
+        "}\n",
+    );
+
+    /// The desktops this session names, lower case (see `fileactions::desktop_names`).
+    fn desktops() -> Vec<String> {
+        crate::fileactions::desktop_names(
+            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+            std::env::var("XDG_SESSION_DESKTOP").ok().as_deref(),
+            std::env::var("DESKTOP_SESSION").ok().as_deref(),
+        )
+    }
+
+    /// Brings the running window forward. Wayland gives no program that right, so each desktop's own
+    /// command does it; where none is known, the running copy's own activation request is all there is.
     fn raise_running() {
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-            let _ = std::process::Command::new("hyprctl").args(["dispatch", "focuswindow", "class:com.rustyfiles.linux"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        let desktops = desktops();
+        if desktops.iter().any(|d| matches!(d.as_str(), "kde" | "plasma")) {
+            raise_kde();
+        } else if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            for class in WINDOW_CLASSES {
+                let _ = std::process::Command::new("hyprctl")
+                    .args(["dispatch", "focuswindow", &format!("class:{class}")])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        } else if std::env::var_os("SWAYSOCK").is_some() {
+            for class in WINDOW_CLASSES {
+                let _ = std::process::Command::new("swaymsg")
+                    .args([format!("[app_id=\"{class}\"] focus")])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
         }
+    }
+
+    /// Brings our window forward on KDE through a KWin script (see [`KWIN_RAISE`]).
+    fn raise_kde() {
+        let qdbus = if crate::on_path("qdbus6") {
+            "qdbus6"
+        } else if crate::on_path("qdbus") {
+            "qdbus"
+        } else {
+            return;
+        };
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        // one fixed file: a launch overwrites the last one instead of leaving a pile behind
+        let script = dir.join("rustyfiles-raise.js");
+        if std::fs::write(&script, KWIN_RAISE).is_err() {
+            return;
+        }
+        let Some(script) = script.to_str() else { return };
+        let call = |method: &str, args: &[&str]| {
+            let _ = std::process::Command::new(qdbus)
+                .args(["org.kde.KWin", "/Scripting", method])
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        };
+        // (an earlier raise's script is unloaded first: a name is loaded once)
+        call("org.kde.kwin.Scripting.unloadScript", &["rustyfiles-raise"]);
+        call("org.kde.kwin.Scripting.loadScript", &[script, "rustyfiles-raise"]);
+        call("org.kde.kwin.Scripting.start", &[]);
     }
 
     pub fn acquire(message: &str) -> Role { acquire_in("rustyfiles", message, &LIMITS) }
@@ -3950,6 +4026,15 @@ pub mod handover {
             assert!(matches!(send(&app, "/tmp/some folder", &lim), Some(true)));
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "/tmp/some folder");
             let _ = std::fs::remove_file(socket_path(&app));
+        }
+
+        /// The compositors name our window after the binary or the desktop entry: the KWin raise
+        /// script has to know both, or a window it does not match stays where it is.
+        #[test]
+        fn the_kde_raise_script_matches_both_window_classes() {
+            for class in WINDOW_CLASSES {
+                assert!(KWIN_RAISE.contains(class), "the script does not match {class}");
+            }
         }
 
         #[test]
