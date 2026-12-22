@@ -13562,23 +13562,32 @@ struct FileDragGhost {
     bg: Hsla,
     fg: Hsla,
     border: Hsla,
+    /// Where the press was inside the row. GPUI puts the drag view at the row's top-left and moves it
+    /// with the pointer, so without this the pill sat as far above the cursor as the press was down
+    /// the row (a tall grid tile put it far away). Padding by it puts the pill back at the pointer.
+    grab: Point<Pixels>,
 }
 
 impl Render for FileDragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            // one size for every drag, however long the name: the text is cut with an ellipsis
-            .w(px(200.))
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(self.border)
-            .bg(self.bg)
-            .text_color(self.fg)
-            .text_sm()
-            .overflow_hidden()
-            .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(self.label.clone()))
+            .pl(self.grab.x + px(12.))
+            .pt(self.grab.y + px(8.))
+            .child(
+                div()
+                    // one size for every drag, however long the name: the text is cut with an ellipsis
+                    .w(px(200.))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(self.border)
+                    .bg(self.bg)
+                    .text_color(self.fg)
+                    .text_sm()
+                    .overflow_hidden()
+                    .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(self.label.clone())),
+            )
     }
 }
 
@@ -13599,10 +13608,10 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
     } else {
         let mut payload = ExternalPaths::default();
         payload.0.extend(drag_paths.iter().cloned());
-        row.on_drag(payload, |d: &ExternalPaths, _, window, cx| {
+        row.on_drag(payload, |d: &ExternalPaths, cursor_offset, window, cx| {
             let p = Palette::for_window(window);
             let label = drag_label(d.paths());
-            cx.new(|_| FileDragGhost { label: label.into(), bg: p.card_bg, fg: p.text, border: p.accent })
+            cx.new(|_| FileDragGhost { label: label.into(), bg: p.card_bg, fg: p.text, border: p.accent, grab: cursor_offset })
         })
             .external_drag_payload(|d: &ExternalPaths, _, _| {
                 // only real files go to other programs (an archive member is a path inside a file until it is extracted)
