@@ -690,45 +690,6 @@ impl FolderView {
         rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
-        if crate::remote::is_writable_remote(&dir) {
-            // remote server: upload the clipboard files, folders with all they hold, then refresh
-            let url = dir.to_string_lossy().into_owned();
-            cx.spawn(async move |this, cx| {
-                if let Ok(Some((paths, kind))) = rx.await {
-                    let work = {
-                        let paths = paths.clone();
-                        let url = url.clone();
-                        cx.background_spawn(async move {
-                            let mut uploaded = Vec::new();
-                            for p in &paths {
-                                if let Err(e) = crate::remote::upload_tree(p, &url) {
-                                    log::warn!("remote upload {p:?}: {e}");
-                                    return (paths, false);
-                                }
-                                uploaded.push(p.clone());
-                            }
-                            (uploaded, true)
-                        })
-                    };
-                    let (paths, ok) = work.await;
-                    if ok && kind == Transfer::Move {
-                        let moved = paths.clone();
-                        cx.background_spawn(async move {
-                            if let Err(e) = rf_win::fileops::delete(&moved, false) {
-                                log::warn!("remote paste: deleting the local originals: {e:#}");
-                            }
-                        })
-                        .await;
-                    }
-                    if ok {
-                        crate::cut_marks::pasted(kind, &paths);
-                    }
-                    let _ = this.update(cx, |v, cx| v.refresh(cx));
-                }
-            })
-            .detach();
-            return;
-        }
         cx.spawn(async move |this, cx| {
             let clip = rx.await.ok().flatten();
             // No files with paths: files that live only in the program that copied them (a remote desktop session, a tool that

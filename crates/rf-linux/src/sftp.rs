@@ -880,6 +880,17 @@ mod tests {
         let cached = cache.get_or_compute(Path::new(&url), &|| false, &mut |_| {}).expect("cached folder size");
         assert_eq!(cached.bytes, 20);
 
+        // a folder of many files at once: every one is its own ssh run, which is where a whole
+        // paste of them can stop half-way
+        let many = tmpdir.join("many");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..40 {
+            std::fs::write(many.join(format!("f{i:02}.txt")), format!("file {i}")).unwrap();
+        }
+        upload_tree(&many, &url).expect("upload many");
+        assert_eq!(list(&format!("{url}/many")).expect("list many").len(), 40);
+        delete(&format!("{url}/many"), true).expect("delete many");
+
         delete(&format!("{url}/renamed.txt"), false).expect("delete file");
         delete(&format!("{url}/tree"), true).expect("delete tree");
         delete(&url, true).expect("delete folder");

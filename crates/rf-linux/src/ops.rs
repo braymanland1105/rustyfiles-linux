@@ -59,7 +59,9 @@ impl Run<'_> {
     fn step(&mut self, name: &Path) {
         self.done_items = (self.done_items + 1).min(self.total_items.max(1));
         let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
-        (self.tracker.on_progress)(self.done_items, self.total_items.max(1), label);
+        // (total first, as the tracker's contract says and the Windows engine reports: the app reads it
+        // as (total, done), so the other way round made the bar jump to the end and left no time left)
+        (self.tracker.on_progress)(self.total_items.max(1), self.done_items, label);
     }
     fn add_bytes(&mut self, n: u64) {
         self.done_bytes += n;
@@ -80,12 +82,12 @@ impl Run<'_> {
 
 /// `name (2).ext`, `name (3).ext`… the first one free in `dir`.
 fn keep_both_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
-    free_name(dir, name, is_dir, &[])
+    free_name(dir, name, is_dir, &std::collections::HashSet::new())
 }
 
 /// The same, also skipping the names `taken` already has: a plan can send several sources of one
 /// name to one folder before any of them is on disk (issue 2536).
-fn free_name(dir: &Path, name: &str, is_dir: bool, taken: &[PathBuf]) -> PathBuf {
+fn free_name(dir: &Path, name: &str, is_dir: bool, taken: &std::collections::HashSet<PathBuf>) -> PathBuf {
     let (stem, ext) = if is_dir { (name, "") } else { split_ext(name) };
     for n in 2..100_000 {
         let candidate = if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") };
@@ -147,7 +149,10 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
             }
         }
     }
-    to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
+    // The owner and the times are kept when the destination takes them: a network share, a FAT
+    // stick or a mount that maps no permissions refuses chmod, and the file itself has arrived
+    // all the same (failing here left the copy as a ".rf-part" file that never showed up).
+    let _ = to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777));
     if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
         let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
     }
@@ -314,14 +319,15 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
 
     // Two sources of one name must not end at one path: the second copy would write over the
     // first, and a move then deletes both sources (issue 2536). The first keeps the name; the
-    // others are kept beside it, as "Keep both" does.
-    let mut taken: Vec<PathBuf> = Vec::new();
+    // others are kept beside it, as "Keep both" does. (A set: a paste of thousands of files
+    // was a scan of the whole list for every one of them.)
+    let mut taken: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for (src, dst) in plan.iter_mut() {
         if taken.contains(dst) {
             let name = dst.file_name().unwrap_or_default().to_string_lossy().into_owned();
             *dst = free_name(dest_dir, &name, src.is_dir(), &taken);
         }
-        taken.push(dst.clone());
+        taken.insert(dst.clone());
     }
 
     let mut totals = Totals::default();
@@ -330,7 +336,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     }
     let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, errors: Vec::new() };
     tracker.bytes.set(0, totals.bytes);
-    (tracker.on_progress)(0, totals.items.max(1), None);
+    (tracker.on_progress)(totals.items.max(1), 0, None);
 
     for (src, dst) in &plan {
         if run.cancelled() {
@@ -479,7 +485,7 @@ fn trash_choosing(choose: &dyn Fn(&Path) -> Option<rf_core::freedesktop_trash::T
     }
     let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, errors: Vec::new() };
     tracker.bytes.set(0, totals.bytes);
-    (tracker.on_progress)(0, totals.items.max(1), None);
+    (tracker.on_progress)(totals.items.max(1), 0, None);
     for p in paths {
         if run.cancelled() {
             return Ok(false);
@@ -540,6 +546,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The app reads a progress report as (total, done). The Linux engine sent (done, total),
+    /// so the bar jumped to the end at once and the time left was nonsense: a copy looked
+    /// finished while it ran, with no useful status.
+    #[test]
+    fn progress_is_reported_as_total_then_done() {
+        use std::sync::{Arc, Mutex};
+        let d = scratch("progress");
+        std::fs::create_dir(d.join("out")).unwrap();
+        for i in 0..5 {
+            std::fs::write(d.join(format!("f{i}")), vec![0u8; 1024]).unwrap();
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let t = Tracker::new(
+            Box::new(move |total, done, _| log.lock().unwrap().push((total, done))),
+            Arc::new(Default::default()),
+        );
+        let sources: Vec<_> = (0..5).map(|i| d.join(format!("f{i}"))).collect();
+        assert!(transfer(Transfer::Copy, &sources, &d.join("out"), &t).unwrap());
+        let events = seen.lock().unwrap();
+        assert_eq!(events.first(), Some(&(5, 0)), "the first report is nothing done of the whole");
+        assert_eq!(*events.last().unwrap(), (5, 5), "the last is all of it done");
+        assert!(events.windows(2).all(|w| w[0].0 == w[1].0), "the total never changes: {events:?}");
+        assert!(events.windows(2).all(|w| w[0].1 <= w[1].1), "done only grows: {events:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

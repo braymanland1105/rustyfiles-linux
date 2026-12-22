@@ -1173,13 +1173,21 @@ fn transfer_now(
     // onto an FTP or SFTP server: the server's own upload, folders with all they hold (Windows' FTP folder cannot be reached through
     // its engine, issue 223); a move deletes the local items once they are all up
     if crate::remote::is_writable_remote(&dest) {
-        let url = dest.to_string_lossy().replace('\\', "/");
+        // (on Windows a path's separators become the URL's slashes; on Linux they already are, and a
+        // backslash is an ordinary character of a name)
+        let url = if cfg!(windows) { dest.to_string_lossy().replace('\\', "/") } else { dest.to_string_lossy().into_owned() };
         let refresh_dir = dest.clone();
-        let title = format!("{}: {} → {}", t!("Kopyalanıyor"), named(&sources), short(&dest));
+        let verb = match kind {
+            Transfer::Copy => t!("Kopyalanıyor"),
+            Transfer::Move => t!("Taşınıyor"),
+        };
+        let title = format!("{verb}: {} → {}", named(&sources), short(&dest));
         let (reread, noted) = reread_after();
-        let on_done: OnDone = Box::new(move |_, cx: &mut App| {
+        let arrived = sources.clone();
+        let on_done: OnDone = Box::new(move |ok, cx: &mut App| {
             if let Some(f) = after {
-                f(Vec::new(), cx);
+                // a failed upload has left some of them there: only a whole one is "arrived"
+                f(if ok { arrived } else { Vec::new() }, cx);
             }
             reread(cx);
             crate::workspace::refresh_dir_everywhere(&refresh_dir, cx);
@@ -1187,15 +1195,44 @@ fn transfer_now(
         start_with(
             cx,
             title,
-            move |_| {
+            move |t| {
                 noted.note(kind, &sources, &dest);
-                for s in &sources {
-                    crate::remote::upload_tree(s, &url)?;
+                let total = sources.len() as u32;
+                (t.on_progress)(total.max(1), 0, None);
+                // One item that fails does not stop the rest: a server that refuses one name
+                // (a permission, a full disk, a connection reset) left every later file
+                // unuploaded, and the paste looked like it did nothing at all.
+                let mut sent: Vec<std::path::PathBuf> = Vec::new();
+                let mut failed: Vec<String> = Vec::new();
+                for (i, s) in sources.iter().enumerate() {
+                    if t.cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match crate::remote::upload_tree(s, &url) {
+                        Ok(()) => sent.push(s.clone()),
+                        Err(e) => {
+                            // the raw question (a marker, a host, a fingerprint) is not for the card:
+                            // the folder asks it properly when the server is opened again
+                            if rf_win::sftp::Question::decode(&e.to_string()).is_some() {
+                                failed.push(t!("SFTP server is waiting for an answer").to_string());
+                                break;
+                            }
+                            failed.push(format!("{}: {e}", s.display()));
+                        }
+                    }
+                    (t.on_progress)(total.max(1), i as u32 + 1, s.file_name().map(|n| n.to_string_lossy().into_owned()));
                 }
-                if kind == Transfer::Move {
-                    fileops::delete(&sources, false)?;
+                let cancelled = t.cancel.load(Ordering::Relaxed);
+                if kind == Transfer::Move && !sent.is_empty() {
+                    if let Err(e) = fileops::delete(&sent, false) {
+                        failed.push(format!("{}: {e:#}", t!("silinemedi")));
+                    }
                 }
-                Ok(true)
+                if !failed.is_empty() {
+                    anyhow::bail!("{} item(s) failed:\n{}", failed.len(), failed.join("\n"));
+                }
+                // what went before a cancel stays there (and its originals were taken from a move)
+                Ok(!cancelled)
             },
             Some(on_done),
         );
